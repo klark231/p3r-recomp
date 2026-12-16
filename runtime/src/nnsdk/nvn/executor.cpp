@@ -2579,6 +2579,49 @@ private:
     uint64_t prof_reset_aside_ = 0, prof_reset_inline_ = 0, prof_reset_taken_ = 0, prof_reset_waited_ = 0;
     std::mutex fence_mutex_;
     std::condition_variable fence_cv_;  // waiters volvió a 0
+    // Completion watcher: on the Switch the GPU writes counter reports (timestamps, samples passed) and copies back to
+    // memory the moment it gets there, whether or not anyone waits on a sync. Here they're written when a submit is
+    // seen finished (note_completed), which used to happen only when the game waited on a sync or a slot came round
+    // again. Unreal's NVN RHI (Persona 3 Reload) instead spins on the report memory itself (main+0x4018680: sleep(0)
+    // until both timestamps of a query are nonzero) and submits nothing meanwhile, so the RHI thread, the render
+    // thread behind it and the game thread behind that waited forever. This thread waits on each submit's fence and
+    // completes it as soon as the GPU is done. <datos>/sin_vigia: as before.
+    std::mutex watch_mutex_;
+    std::condition_variable watch_cv_;
+    uint64_t watch_target_ = 0;
+    bool watch_started_ = false;
+    void watch_submit(uint64_t submit) {
+        static const bool off = NVN_FLAG("sin_vigia");
+        if (off) return;
+        {
+            std::lock_guard lock(watch_mutex_);
+            if (submit <= watch_target_) return;
+            watch_target_ = submit;
+            if (!watch_started_) {
+                watch_started_ = true;
+                std::thread([this] { watch_loop(); }).detach();  // lives as long as the process (the executor is global)
+            }
+        }
+        watch_cv_.notify_one();
+    }
+    void watch_loop() {
+        pthread_setname_np(pthread_self(), "NvnWatch");
+        uint64_t done = 0, completed = 0;
+        for (;;) {
+            uint64_t target;
+            {
+                std::unique_lock lock(watch_mutex_);
+                watch_cv_.wait(lock, [&] { return watch_target_ > done; });
+                target = watch_target_;
+            }
+            // (the newest submit: a fence covers everything submitted to the queue before it, and note_completed
+            // writes the reports of every earlier slot too)
+            if (wait_submit(target, UINT64_MAX)) completed++;
+            done = target;
+            if (completed == 1) NVN_LOG("vigía: primer envío completado sin que nadie lo esperara (#%llu)\n",
+                                         static_cast<unsigned long long>(target));
+        }
+    }
     // Recursos que el juego soltó, pendientes de que la GPU termine el último envío que pudo usarlos.
     struct Retired {
         uint64_t serial = 0;  // textura: sus vistas (y los framebuffers que las usan) caen con ella
@@ -4623,6 +4666,7 @@ void Executor::finish(bool wait) {
         submitted_.store(f.submit, std::memory_order_release);
         prof_submits_++;
         if (wait) wait_slot(f);
+        else watch_submit(f.submit);
     }
     cur_ = (cur_ + 1) % kInFlight;
     if (NVN_FLAG("registro")) watch_kgsl();  // DEPURACIÓN: lee /sys de la GPU cada medio segundo
@@ -5523,6 +5567,15 @@ void Executor::write_stamps(InFlight& f) {
     uint64_t ticks[kStampsPerSlot];
     if (vkGetQueryPoolResults(vk()->device, f.queries, 0, n, sizeof ticks, ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT) !=
         VK_SUCCESS) {
+        // The game's reports still get a time (from the CPU clock, in 614.4 MHz ticks like the rest): a report left
+        // at zero is one a game spinning on its memory waits for forever.
+        uint64_t now;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+        for (const InFlight::Stamp& s : f.stamps) {
+            if (s.own) continue;
+            const uint64_t report[2] = {0, now * 32 + s.extra};
+            memcpy(reinterpret_cast<void*>(s.address), report, sizeof report);
+        }
         f.stamps.clear();
         return;
     }

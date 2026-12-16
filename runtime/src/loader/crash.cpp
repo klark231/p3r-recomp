@@ -107,7 +107,13 @@ void on_crash(int sig, siginfo_t* info, void* ctx) {
     for (int depth = 0; depth < 24 && fp && !(fp & 7) && readable(fp); depth++) {
         auto* frame = reinterpret_cast<uint64_t*>(fp);
         if (!frame[1]) break;
-        fprintf(out, "  #%-2d %s\n", depth, describe_addr(frame[1]).c_str());
+        // (return addresses saved by the game carry pointer-authentication bits above the address: stripped with
+        // xpaclri, a hint that is a plain no-op on CPUs without pointer authentication, so they read as main+offset;
+        // Persona 3 Reload signs them)
+        register uint64_t lr asm("x30") = frame[1];
+        asm volatile("hint #7" : "+r"(lr));
+        const uint64_t ret = lr;
+        fprintf(out, "  #%-2d %s\n", depth, describe_addr(ret).c_str());
         if (frame[0] <= fp) break;
         fp = frame[0];
     }

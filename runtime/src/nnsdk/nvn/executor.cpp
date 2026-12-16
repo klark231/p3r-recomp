@@ -102,6 +102,7 @@ constexpr int kMaxUniforms = 18, kMaxTextures = 32, kMaxStorage = 16, kMaxVertex
 // las texturas (8 ranuras de 8 bytes, 0x128..0x168); si un shader pide una imagen fuera de ahí o en una ranura vacía,
 // se reparten por orden (la de offset menor, la primera ranura enlazada…). resolve_image registra lo que decide.
 constexpr uint32_t kImageHandleBase = 0x128;
+constexpr uint64_t kPointerStorageMax = 4 << 20;  // pointer_storage: a buffer behind a raw pointer, at most this much
 constexpr VkDeviceSize kStagingChunk = 16 << 20;  // también lo más grande que cabe en una reserva
 constexpr VkDeviceSize kFreeStagingBytes = 128 << 20;  // trozos de staging sueltos que se guardan para reutilizar
 // Un teléfono con poca RAM (menos de 5 GB en total, o <datos>/low_memory; Settings → Performance → Low memory; de MH
@@ -2059,6 +2060,8 @@ private:
     // 20 bits de abajo, sampler arriba) tras la máscara y el sampler fijo del shader. bindless_set: el set 1 de los arrays
     // con índice dinámico (decals, sondas de reflexión), uno por contenido y envío (bindless_cache_).
     bool resolve_handle(uint32_t word, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
+    bool pointer_storage(int stage, const Resource& r, BufferRange& range);
+    std::map<uint64_t, uint64_t> pointer_extents_;  // memory pools seen by pointer_storage: start -> end
     VkDescriptorSetLayout bindless_layout_locked(const nvnshader::Translated* const* shaders);  // con objects_mutex_
     // known: el layout del set 1 si ya se sabe (Layout::bindless); si no, se saca de los shaders.
     VkDescriptorSet bindless_set(const ProgramStage* const* stages, VkDescriptorSetLayout known = VK_NULL_HANDLE);
@@ -11728,6 +11731,49 @@ int shader_target(uint32_t texture_type) {
 // un sampler fijo: (palabra & handle_and_mask) | handle_or. Las sondas de reflexión de MH Rise guardan
 // medio float << 16 | índice y el shader hace (v & 0x7fff) | 0x10b00000 (sampler 267); los decals guardan el índice y
 // el shader ORea 0x10800000 (264). 0xffffffff es "sin textura": el shader lo comprueba antes de muestrear.
+// A storage buffer whose address the game keeps in one of its own uniform buffers, not in the driver's table in c0: Unreal's
+// NVN2 RHI hands its shaders raw GPU pointers (Persona 3 Reload's static meshes read the scene's primitive data through
+// the 64-bit address in c16[0x20]: LDG.E.128 [R+UR4]), which Eden turns into a storage buffer "with its handle in"
+// c16[0x20]. Bound from that address to the end of the memory pool holding it, at most kPointerStorageMax: the buffer's
+// size isn't anywhere the shader reads. Unbound (256 bytes of zeros) the static meshes' vertex shaders read zero
+// transforms and the whole station came out empty but for the skinned characters. <data>/sin_ssbo_puntero: as before.
+bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range) {
+    static const bool off = NVN_FLAG("sin_ssbo_puntero");
+    const int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
+    if (off || r.kind != Resource::StorageBuffer || index < 0 || index >= kMaxUniforms) return false;
+    const BufferRange& u = st_.bindings[stage].uniforms[index];
+    uint64_t address = 0;
+    if (!u.address || uint64_t{r.cbuf_offset} + 8 > u.size ||
+        !safe_read(&address, reinterpret_cast<const void*>(u.address + r.cbuf_offset), 8) || !address)
+        return false;
+    uint64_t extent = 0;
+    if (auto it = pointer_extents_.upper_bound(address); it != pointer_extents_.begin()) {
+        --it;
+        if (address < it->second) extent = it->second - address;  // [start, end) of a pool seen before
+    }
+    if (!extent) {
+        uint64_t start = 0, end = 0;
+        nvn::g_memory_pools.find_if([&](const void*, const nvn::MemoryPool& p) {
+            const auto base = reinterpret_cast<uint64_t>(p.storage);
+            if (address < base || address >= base + p.size) return false;
+            start = base, end = base + p.size;
+            return true;
+        });
+        if (!end) return false;
+        if (pointer_extents_.size() > 4096) pointer_extents_.clear();
+        pointer_extents_[start] = end;
+        extent = end - address;
+    }
+    range.address = address;
+    range.size = std::min<uint64_t>(extent, kPointerStorageMax);
+    static int logged = 0;
+    if (nvn::first_times(logged, 12) || frame_ == trace_frame_)
+        NVN_LOG("%sSSBO por puntero %s c%u[0x%x]: %#llx+%llu\n", frame_ == trace_frame_ ? "F " : "",
+                nvnshader::stage_name(static_cast<Stage>(stage)), r.cbuf_index, r.cbuf_offset,
+                static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.size));
+    return true;
+}
+
 bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp) {
     tex = nullptr;
     smp = nullptr;
@@ -14577,6 +14623,7 @@ void Executor::draw(const cmd::Draw& in) {
                 if (r.cbuf_index == 0 && r.cbuf_offset >= base && r.cbuf_offset < base + 16 * kMaxStorage)
                     range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
                 if (r.cbuf_index == nvnshader::kXfbBank) range = xfb_range_;  // transform feedback emulado (setup_xfb)
+                if (!range.address && r.cbuf_index != 0) pointer_storage(s, r, range);
                 if (r.is_written && range.address) {
                     static int logged = 0;
                     if (frame_ == trace_frame_ && range.size == 20 && d.index_type >= 0)  // DEPURACIÓN: args de la compactación
@@ -17079,6 +17126,9 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             int index = static_cast<int>((r.cbuf_offset - kComputeStorageBase) / 16);
             if (index < kMaxStorage) range = sb.storage[index];
             if (range.address && !r.is_written) note_read(5, range.address, range.size);
+        } else if (r.kind == Resource::StorageBuffer && r.cbuf_index != kComputeDriverBank &&
+                   pointer_storage(S, r, range) && !r.is_written) {
+            note_read(5, range.address, range.size);
         }
         if (!src && range.address) src = reinterpret_cast<const void*>(range.address);
         VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256,

@@ -12201,7 +12201,23 @@ bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r,
     const bool bank_ok = r.cbuf_index == bank || (image_base_120_ && s == Stage::Compute && r.cbuf_index == kTextureHandleBank);
     int slot = -1;
     bool by_offset = false;
-    if (bank_ok && r.cbuf_offset >= base && (r.cbuf_offset - base) % 8 == 0 &&
+    // The handle in one of the game's uniform buffers (Switch 2, Unreal: compute shaders write their output images
+    // through handles in uniform buffer 13, c16 in graphics and c0[0xe0] in compute; see IndirectConstantBank). The word
+    // is what nvnDeviceGetImageHandle returned: the image id.
+    uint32_t game_id = ~0u;
+    if (r.cbuf_index >= kUniformBankBase && r.cbuf_index < kUniformBankBase + static_cast<uint32_t>(kMaxUniforms)) {
+        const BufferRange& u = b.uniforms[r.cbuf_index - kUniformBankBase];
+        uint32_t word = 0;
+        if (u.address && uint64_t{r.cbuf_offset} + 4 <= u.size &&
+            safe_read(&word, reinterpret_cast<const void*>(u.address + r.cbuf_offset), 4) && word != ~0u)
+            game_id = word & 0xFFFFF;
+        static int logged = 0;
+        if (nvn::first_times(logged, 16) || frame_ == trace_frame_)
+            NVN_LOG("%simagen %s con handle en c%u[0x%x] (%s): %s%u\n", frame_ == trace_frame_ ? "F " : "",
+                    nvnshader::stage_name(s), r.cbuf_index, r.cbuf_offset, r.is_written ? "escrita" : "leída",
+                    game_id == ~0u ? "sin handle " : "id ", game_id == ~0u ? 0u : game_id);
+        if (game_id == ~0u) return false;
+    } else if (bank_ok && r.cbuf_offset >= base && (r.cbuf_offset - base) % 8 == 0 &&
         (r.cbuf_offset - base) / 8 < static_cast<uint32_t>(kMaxImages) && b.images[(r.cbuf_offset - base) / 8]) {
         slot = static_cast<int>((r.cbuf_offset - base) / 8);
         by_offset = true;
@@ -12224,8 +12240,8 @@ bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r,
                 r.cbuf_index, r.cbuf_offset, r.is_written ? "escrita" : "leída", slot, by_offset ? "offset" : "orden",
                 bound.empty() ? " ninguna" : bound.c_str());
     }
-    if (slot < 0) return false;
-    const uint32_t id = handle_texture_id(b.images[slot]);
+    if (slot < 0 && game_id == ~0u) return false;
+    const uint32_t id = game_id != ~0u ? game_id : handle_texture_id(b.images[slot]);
     if (st_.texture_pool && id < st_.texture_pool->textures.size()) {
         const TexturePoolEntry& e = st_.texture_pool->textures[id];
         tex = e.texture;
@@ -16452,11 +16468,15 @@ void Executor::prepare_dispatch_overlays() {
             }
             continue;
         }
-        if (r.kind != Resource::StorageBuffer || r.cbuf_index != kComputeDriverBank || r.cbuf_offset < kComputeStorageBase)
-            continue;
-        const uint32_t index = (r.cbuf_offset - kComputeStorageBase) / 16;
-        if (index >= static_cast<uint32_t>(kMaxStorage)) continue;
-        const BufferRange& range = sb.storage[index];
+        if (r.kind != Resource::StorageBuffer) continue;
+        BufferRange range{};
+        if (r.cbuf_index == kComputeDriverBank && r.cbuf_offset >= kComputeStorageBase) {
+            const uint32_t index = (r.cbuf_offset - kComputeStorageBase) / 16;
+            if (index >= static_cast<uint32_t>(kMaxStorage)) continue;
+            range = sb.storage[index];
+        } else if (r.cbuf_index == kComputeDriverBank || !pointer_storage(static_cast<int>(Stage::Compute), r, range)) {
+            continue;  // a buffer behind a pointer in a uniform buffer (Switch 2): its overlay too, as in dispatch
+        }
         if (!range.address || !range.size) continue;
         const uint64_t size = std::min<uint64_t>(range.size, kStagingChunk);
         if (r.is_written) {
@@ -17075,6 +17095,16 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         memcpy(driver + kComputeUbeBase + 16 * j, &u.address, 8);
         memcpy(driver + kComputeUbeBase + 16 * j + 8, &size, 4);
     }
+    // Switch 2: NVN2 keeps uniform buffer i (from 5 on) at c0[0x10 + 16·i] (kNvn2ComputeUniformTable). The translator
+    // turns the loads through it into reads of bank 3 + i; the table is still filled for whatever reads it as data (a
+    // null check, an address compare). 5..15 end at 0x110, below the image handles of 0x120.
+    for (uint32_t i = 5; i < 16 && i < static_cast<uint32_t>(kMaxUniforms); i++) {
+        const BufferRange& u = sb.uniforms[i];
+        if (!u.address) continue;
+        const uint32_t at = nvnshader::kNvn2ComputeUniformTable + 16 * i, size = static_cast<uint32_t>(u.size);
+        memcpy(driver + at, &u.address, 8);
+        memcpy(driver + at + 8, &size, 4);
+    }
     for (int k = 0; k < kMaxStorage && kComputeStorageBase + 16 * k + 16 <= kComputeDriverSize; k++) {
         uint32_t size = static_cast<uint32_t>(sb.storage[k].size);
         memcpy(driver + kComputeStorageBase + 16 * k, &sb.storage[k].address, 8);
@@ -17126,6 +17156,13 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             int index = static_cast<int>((r.cbuf_offset - kComputeStorageBase) / 16);
             if (index < kMaxStorage) range = sb.storage[index];
             if (range.address && !r.is_written) note_read(5, range.address, range.size);
+        } else if (r.cbuf_index == kComputeDriverBank && !r.is_written &&
+                   r.cbuf_offset >= nvnshader::kNvn2ComputeUniformTable + 16 * 5 &&
+                   r.cbuf_offset < nvnshader::kNvn2ComputeUniformTable + 16 * 16 &&
+                   (r.cbuf_offset - nvnshader::kNvn2ComputeUniformTable) % 16 == 0) {
+            // Switch 2: a uniform buffer read as memory through its NVN2 table entry, when the translator could not
+            // turn the reads into constant buffer reads.
+            range = sb.uniforms[(r.cbuf_offset - nvnshader::kNvn2ComputeUniformTable) / 16];
         } else if (r.kind == Resource::StorageBuffer && r.cbuf_index != kComputeDriverBank &&
                    pointer_storage(S, r, range) && !r.is_written) {
             note_read(5, range.address, range.size);
@@ -19527,7 +19564,10 @@ void take_queue_stats(uint64_t& max_pending, uint64_t& stale_uploads) {
     max_pending = g_queue_max_pending.exchange(0, std::memory_order_relaxed);
     stale_uploads = g_stale_uploads.exchange(0, std::memory_order_relaxed);
 }
-void note_cpu_flush(uint64_t address, uint64_t size) { g_submit_queue.note_flush(address, size); }
+void note_cpu_flush(uint64_t address, uint64_t size) {
+    g_submit_queue.note_flush(address, size);
+    nvn2_code_flushed(address, size);
+}
 std::recursive_mutex& executor_mutex() { return g_mutex; }
 void note_executor_lock_wait(uint64_t ns) {
     g_executor_lock_waits.fetch_add(1, std::memory_order_relaxed);

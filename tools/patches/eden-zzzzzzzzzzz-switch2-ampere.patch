@@ -590,7 +590,7 @@ index ad8b2ec..a590a59 100644
      bool need_input_position_indirect{};
      Id input_position{};
 diff --git a/src/shader_recompiler/environment.h b/src/shader_recompiler/environment.h
-index 2225d13..005eb2d 100644
+index 2225d13..1ccf630 100644
 --- a/src/shader_recompiler/environment.h
 +++ b/src/shader_recompiler/environment.h
 @@ -7,9 +7,11 @@
@@ -613,7 +613,7 @@ index 2225d13..005eb2d 100644
  };
  
  class Environment {
-@@ -78,6 +81,13 @@ public:
+@@ -78,6 +81,22 @@ public:
  
      [[nodiscard]] virtual u64 ReadInstruction(u32 address) = 0;
  
@@ -624,10 +624,19 @@ index 2225d13..005eb2d 100644
 +    // Native raw-pointer layouts can mix addresses and scalar parameters.
 +    [[nodiscard]] virtual bool IsCbufStorageBufferPointer(u32, u32) { return true; }
 +
++    // A 64-bit address at c[cbuf_index][cbuf_offset] that points at the start of a constant buffer
++    // the host binds as bank N (NVN2 compute: uniform buffers past the hardware banks are read
++    // through their address in the driver bank). Global loads from that address plus an offset
++    // become constant buffer reads of bank N, so pointers and texture handles stored there are
++    // tracked like any other constant buffer value.
++    [[nodiscard]] virtual std::optional<u32> IndirectConstantBank(u32 /*cbuf_index*/, u32 /*cbuf_offset*/) const {
++        return std::nullopt;
++    }
++
      [[nodiscard]] virtual u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) = 0;
  
      [[nodiscard]] virtual TextureType ReadTextureType(u32 raw_handle) = 0;
-@@ -116,6 +126,32 @@ public:
+@@ -116,6 +135,32 @@ public:
  
      virtual void Dump(u64 pipeline_hash, u64 shader_hash) = 0;
  
@@ -2412,10 +2421,10 @@ index 0000000..7b682de
 +} // namespace Shader::Ampere
 diff --git a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
 new file mode 100644
-index 0000000..345641f
+index 0000000..9717d9f
 --- /dev/null
 +++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
-@@ -0,0 +1,3990 @@
+@@ -0,0 +1,4015 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Encoding reference: Mesa NAK sm70_encode.rs (MIT), Copyright 2022 Collabora, Ltd.
@@ -2703,7 +2712,8 @@ index 0000000..345641f
 +            if (reg == 63) return 255;
 +            return ~0U;
 +        };
-+        if (opcode == 0x292 && (insn.Bits(12, 4) != 7 || insn.Bits(40, 24) || insn.Bits(80, 1) ||
++        // A guarded ULOP3 (@UPn) goes through the uniform predicate guard below, like the other uniform ALU ops.
++        if (opcode == 0x292 && (insn.Bits(40, 24) || insn.Bits(80, 1) ||
 +                                insn.Bits(81, 3) != 7 || insn.Bits(87, 4) != 15 || !insn.Bits(91, 1)))
 +            return fail(index, "native uniform logic mode");
 +        if (opcode == 0x291 || opcode == 0x2a4 || opcode == 0x2a5 || opcode == 0x8a4 || opcode == 0x891 || opcode == 0x892 || opcode == 0x890 || opcode == 0x290 || opcode == 0x292) {
@@ -2737,7 +2747,7 @@ index 0000000..345641f
 +            }
 +        }
 +        const bool uniform_predication = !uniform_predicate_bank && (opcode == 0x899 || opcode == 0xabb || opcode == 0xab9 || opcode == 0xc82 || opcode == 0x882 ||
-+            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290);
++            original_opcode == 0x291 || original_opcode == 0x2a4 || original_opcode == 0x2a5 || original_opcode == 0x8a4 || original_opcode == 0x891 || original_opcode == 0x890 || original_opcode == 0x290 || original_opcode == 0x292);
 +        const u32 native_predicate = insn.Bits(12, 4);
 +        const bool guarded_uniform = uniform_predication && native_predicate != 7;
 +        if (guarded_uniform && (native_predicate & 7) == 7)
@@ -3616,16 +3626,24 @@ index 0000000..345641f
 +            emit(0x38f0000000070000ULL | (u64{250} << 8) | (u64{1} << (target + 20)));
 +            break;
 +        }
-+        case 0x299: { // USHF.L.W.U32.HI Ud, URZ, Us, Uc: Ud = Uc << (Us & 31), register shift amount
-+            const u32 high = insn.Bits(64, 8);
-+            const u32 source = uniform_register(insn.words[1]), carrier = uniform_register(high);
-+            // Bit 76 selects USHF.R.W.U32.HI: Ud = Uc >> (Us & 31).
-+            const bool right = insn.words[2] == (0x08011e00U | high);
-+            if (insn.Bits(24, 8) != 63 || (insn.words[2] != (0x08010e00U | high) && !right) || dest >= 63 ||
-+                insn.words[1] >= 64 || source == ~0U || carrier == ~0U || native_predicate != 7)
++        case 0x299: { // USHF with a register shift amount: funnel shift of a 32-bit half by Us.
++            // Word 2: bit 16 .HI (the result is the high word: the value is Uc, the low half URZ); bits 8..15, the mode:
++            // bit 4 .R (else .L), bit 3 .W (amount & 31; else it clamps at 32), bits 1..2 the type (3 .U32, 2 .S32).
++            // Without .HI the value is Ua and the high half URZ: the low word of (0:Ua) shifted, a logical shift either
++            // way. P3R's compute shaders use .L.W.U32.HI, .L.U32.HI and .L.W.U32 / .L.U32.
++            const u32 low = insn.Bits(24, 8), high = insn.Bits(64, 8), amount = insn.words[1];
++            const u32 mode = (insn.words[2] >> 8) & 0xff;
++            const bool high_word = (insn.words[2] >> 16) & 1, right = (mode >> 4) & 1, wrap = (mode >> 3) & 1;
++            const u32 type = (mode >> 1) & 3;
++            const u32 value = high_word ? high : low;
++            if ((insn.words[2] & 0xfffe0000U) != 0x08000000U || (mode & 0xe1) || (type != 3 && type != 2) ||
++                (high_word ? low != 63 : high != 63) || value >= 63 || dest >= 63 || amount >= 64 ||
++                uniform_register(amount) == ~0U || native_predicate != 7)
 +                return fail(index, "native uniform shift mode");
-+            emit((right ? 0x5c28000000070000ULL : 0x5c48000000070000ULL) | uniform_register(static_cast<u32>(dest)) | (u64{carrier} << 8) |
-+                 (u64{source} << 20) | (u64{1} << 39));
++            const bool arithmetic = right && high_word && type == 2;
++            emit((right ? 0x5c28000000000000ULL : 0x5c48000000000000ULL) | 0x70000ULL |
++                 uniform_register(static_cast<u32>(dest)) | (u64{uniform_register(value)} << 8) |
++                 (u64{uniform_register(amount)} << 20) | (u64{wrap} << 39) | (u64{arithmetic} << 48));
 +            break;
 +        }
 +        case 0x882: { // UMOV immediate.
@@ -4343,13 +4361,21 @@ index 0000000..345641f
 +            }
 +            break;
 +        }
-+        case 0x370: { // Bindless TXQ dimensions from a handle/mip register pair.
-+            const u32 mask = insn.Bits(72, 4), source = insn.Bits(24, 8);
-+            if (insn.words[1] != 0x08000000 || insn.Bits(64, 8) != 255 ||
-+                (mask != 1 && mask != 3 && mask != 8) ||
-+                (insn.words[2] & ~0xf00U) != 255 || source > 253 || dest >= 254)
++        case 0x370: { // Bindless TXQ dimensions: handle in Ra, mip level in the register at bits 64..71 (RZ: level 0).
++            // Maxwell's TXQ.B reads the handle from Ra and the level from Ra + 1: other pairs go through R250/R251.
++            const u32 mask = insn.Bits(72, 4), source = insn.Bits(24, 8), level = insn.Bits(64, 8);
++            const u32 results = static_cast<u32>(std::popcount(mask));
++            if (insn.words[1] != 0x08000000 || !mask || (insn.words[2] & ~0xfffU) || source > 253 ||
++                dest + results > reserved_register)
 +                return fail(index, "native bindless texture dimension query mode");
-+            emit(0xdf50000000000000ULL | predicate | dest | (u64{source} << 8) |
++            u32 pair = source;
++            if (level != source + 1) {
++                pair = 250;
++                emit(0x5c98000000000000ULL | predicate | 250 | (u64{source} << 20) | (u64{15} << 39));
++                if (level == 255) mov_imm(251, 0);
++                else emit(0x5c98000000000000ULL | predicate | 251 | (u64{level} << 20) | (u64{15} << 39));
++            }
++            emit(0xdf50000000000000ULL | predicate | dest | (u64{pair} << 8) |
 +                 (u64{1} << 22) | (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49));
 +            break;
 +        }
@@ -5063,6 +5089,14 @@ index 0000000..345641f
 +        }
 +        case 0x896: { // UPRMT sign extension of the low half-word.
 +            const u32 source = uniform_register(insn.Bits(24, 8));
++            const u32 other = uniform_register(insn.Bits(64, 8));
++            // Any other immediate selector without a mode (P3R: 0x0123, a byte swap): Maxwell's PRMT with an immediate.
++            if (insn.words[1] != 0x9910 && dest < 63 && source != ~0U && other != ~0U && native_predicate == 7 &&
++                insn.words[1] <= 0x7ffff && (insn.words[2] & ~0xffU) == 0x08000000U) {
++                emit(0x36c0000000000000ULL | predicate | uniform_register(static_cast<u32>(dest)) | (u64{source} << 8) |
++                     (u64{insn.words[1]} << 20) | (u64{other} << 39));
++                break;
++            }
 +            if (dest >= 63 || source == ~0U || native_predicate != 7 ||
 +                insn.words[1] != 0x9910 || insn.words[2] != 0x0800003f)
 +                return fail(index, "native uniform permutation mode");
@@ -13071,16 +13105,17 @@ index 0000000..02d4d76
 +};
 +} // namespace Shader::Optimization
 diff --git a/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
-index 7fcbc96..29ea4f4 100644
+index 7fcbc96..4b9e959 100644
 --- a/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
 +++ b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
-@@ -4,12 +4,16 @@
+@@ -4,12 +4,17 @@
  // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
 +#include <cstdlib>
  #include <optional>
 +#include <string>
++#include <unordered_set>
  
  #include <boost/container/flat_set.hpp>
 +#include <fmt/format.h>
@@ -13091,7 +13126,7 @@ index 7fcbc96..29ea4f4 100644
  #include "shader_recompiler/frontend/ir/basic_block.h"
  #include "shader_recompiler/frontend/ir/breadth_first_search.h"
  #include "shader_recompiler/frontend/ir/ir_emitter.h"
-@@ -336,9 +340,35 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
+@@ -336,9 +341,35 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
      };
  }
  
@@ -13129,7 +13164,7 @@ index 7fcbc96..29ea4f4 100644
          if (inst->GetOpcode() != IR::Opcode::GetCbufU32 &&
              inst->GetOpcode() != IR::Opcode::GetCbufU32x2) {
              return std::nullopt;
-@@ -368,13 +398,78 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias)
+@@ -368,13 +399,88 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias)
              // point to them
              return std::nullopt;
          }
@@ -13183,10 +13218,20 @@ index 7fcbc96..29ea4f4 100644
 +                enqueue(inst->Arg(2));
 +                break;
 +            case IR::Opcode::CompositeExtractU32x2:
-+                if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() == 0) {
++            case IR::Opcode::CompositeExtractU32x4: {
++                if (!inst->Arg(1).IsImmediate() || inst->Arg(0).IsImmediate()) break;
++                const u32 element{inst->Arg(1).U32()};
++                const IR::Inst* const vector{inst->Arg(0).InstRecursive()};
++                // A pointer assembled from words (a 128-bit table load split by RewriteIndirectConstantLoads):
++                // the low word of the pointer is that element.
++                if (vector->GetOpcode() == IR::Opcode::CompositeConstructU32x2 ||
++                    vector->GetOpcode() == IR::Opcode::CompositeConstructU32x4) {
++                    if (element < vector->NumArgs()) enqueue(vector->Arg(element));
++                } else if (element == 0 && inst->GetOpcode() == IR::Opcode::CompositeExtractU32x2) {
 +                    enqueue(inst->Arg(0));
 +                }
 +                break;
++            }
 +            default:
 +                break;
 +            }
@@ -13209,7 +13254,7 @@ index 7fcbc96..29ea4f4 100644
      // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
      // avoid getting false positives
      static constexpr Bias nvn_bias{
-@@ -389,12 +484,78 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info)
+@@ -389,12 +495,78 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info)
          // Failed to track the low address, use NVN fallbacks
          return;
      }
@@ -13290,12 +13335,221 @@ index 7fcbc96..29ea4f4 100644
          if (!storage_buffer) {
              // If that also fails, use NVN fallbacks
              LOG_WARNING(Shader, "Storage buffer failed to track, using global memory fallbacks");
-@@ -531,14 +692,14 @@ void Replace(IR::Block& block, IR::Inst& inst, const IR::U32& storage_index,
+@@ -529,16 +701,223 @@ void Replace(IR::Block& block, IR::Inst& inst, const IR::U32& storage_index,
+         throw InvalidArgument("Invalid global memory opcode {}", inst.GetOpcode());
+     }
  }
++
++/// A low address word as a linear form of the low word B of an indirect constant buffer address:
++/// lo * (B & 0xffff) + hi * (B >> 16) + imm + the sum of terms that do not depend on B.
++/// B itself is lo = 1, hi = 0x10000: the multiply the compiler splits in 16-bit halves (XMAD,
++/// IMAD.WIDE lowered) still adds up to B when it multiplies by one.
++struct IndirectForm {
++    std::optional<u32> bank;
++    u32 lo{};
++    u32 hi{};
++    u32 imm{};
++    small_vector<IR::Value, 4> terms;
++
++    bool Constant() const noexcept {
++        return !bank && terms.empty();
++    }
++};
++
++class IndirectConstantTracker {
++public:
++    explicit IndirectConstantTracker(Environment& env_) : env{env_} {}
++
++    std::optional<IndirectForm> Evaluate(const IR::Value& value, u32 depth = 0) {
++        if (value.IsImmediate()) {
++            if (value.Type() != IR::Type::U32) return std::nullopt;
++            return IndirectForm{.imm = value.U32()};
++        }
++        if (depth > 24 || ++steps > 512) return std::nullopt;
++        IR::Inst* const inst{value.InstRecursive()};
++        const auto opaque = [&]() -> std::optional<IndirectForm> {
++            IndirectForm form;
++            form.terms.push_back(IR::Value{inst});
++            return form;
++        };
++        switch (inst->GetOpcode()) {
++        case IR::Opcode::GetCbufU32:
++            if (inst->Arg(0).IsImmediate() && inst->Arg(1).IsImmediate()) {
++                const u32 index{inst->Arg(0).U32()}, offset{inst->Arg(1).U32()};
++                if (const auto bank = env.IndirectConstantBank(index, offset)) return Base(*bank);
++                // The shader's own constants (strides, start offsets) are known when it is built.
++                if (index == 1) return IndirectForm{.imm = env.ReadCbufValue(index, offset)};
++            }
++            return opaque();
++        case IR::Opcode::CompositeExtractU32x2: {
++            if (!inst->Arg(1).IsImmediate() || inst->Arg(0).IsImmediate()) return opaque();
++            const u32 element{inst->Arg(1).U32()};
++            const IR::Inst* const vector{inst->Arg(0).InstRecursive()};
++            if (vector->GetOpcode() == IR::Opcode::CompositeConstructU32x2 && element < 2)
++                return Evaluate(vector->Arg(element), depth + 1);
++            if (vector->GetOpcode() != IR::Opcode::GetCbufU32x2 || !vector->Arg(0).IsImmediate() ||
++                !vector->Arg(1).IsImmediate())
++                return opaque();
++            const u32 index{vector->Arg(0).U32()}, offset{vector->Arg(1).U32() + element * 4};
++            if (element == 0) {
++                if (const auto bank = env.IndirectConstantBank(index, offset)) return Base(*bank);
++            }
++            if (index == 1) return IndirectForm{.imm = env.ReadCbufValue(index, offset)};
++            return opaque();
++        }
++        case IR::Opcode::IAdd32:
++        case IR::Opcode::ISub32: {
++            auto a{Evaluate(inst->Arg(0), depth + 1)};
++            auto b{Evaluate(inst->Arg(1), depth + 1)};
++            if (!a || !b) return std::nullopt;
++            if (inst->GetOpcode() == IR::Opcode::ISub32) {
++                // Terms only add up: a subtracted unknown keeps the whole difference opaque.
++                if (!b->terms.empty()) return a->bank || b->bank ? std::nullopt : opaque();
++                b->lo = 0u - b->lo, b->hi = 0u - b->hi, b->imm = 0u - b->imm;
++            }
++            return Add(std::move(*a), std::move(*b));
++        }
++        case IR::Opcode::IMul32:
++        case IR::Opcode::ShiftLeftLogical32: {
++            auto a{Evaluate(inst->Arg(0), depth + 1)};
++            auto b{Evaluate(inst->Arg(1), depth + 1)};
++            if (!a || !b) return std::nullopt;
++            if (inst->GetOpcode() == IR::Opcode::ShiftLeftLogical32) {
++                if (!b->Constant() || b->imm >= 32) return a->bank ? std::nullopt : opaque();
++                b->imm = 1u << b->imm;
++            } else if (!b->Constant()) {
++                std::swap(a, b);
++                if (!b->Constant()) return a->bank || b->bank ? std::nullopt : opaque();
++            }
++            if (a->Constant()) return IndirectForm{.imm = a->imm * b->imm};
++            if (!a->bank) return opaque();
++            if (!a->terms.empty() && b->imm != 1) return std::nullopt;
++            a->lo *= b->imm, a->hi *= b->imm, a->imm *= b->imm;
++            return a;
++        }
++        case IR::Opcode::BitFieldUExtract: {
++            if (!inst->Arg(1).IsImmediate() || !inst->Arg(2).IsImmediate() || inst->Arg(2).U32() != 16) return opaque();
++            auto a{Evaluate(inst->Arg(0), depth + 1)};
++            if (!a) return std::nullopt;
++            const u32 position{inst->Arg(1).U32()};
++            if (a->Constant()) return IndirectForm{.imm = position < 32 ? (a->imm >> position) & 0xffff : 0};
++            if (!a->bank) return opaque();
++            // Only the halves of B itself.
++            if (a->lo != 1 || a->hi != 0x10000 || a->imm || !a->terms.empty() || (position != 0 && position != 16))
++                return std::nullopt;
++            IndirectForm half{.bank = a->bank};
++            (position == 0 ? half.lo : half.hi) = 1;
++            return half;
++        }
++        case IR::Opcode::Phi: {
++            // A register the loop never changes still reaches here as a web of Phis of itself (nested loops: Phis of
++            // Phis). One value entering the web is that value.
++            const std::optional<IR::Value> single{PhiWebValue(inst)};
++            if (!single || !visiting.insert(inst).second) return opaque();
++            auto result{Evaluate(*single, depth + 1)};
++            visiting.erase(inst);
++            if (result && !result->bank) return opaque();
++            return result;
++        }
++        default:
++            return opaque();
++        }
++    }
++
++private:
++    static std::optional<IR::Value> PhiWebValue(IR::Inst* phi) {
++        std::optional<IR::Value> single;
++        small_vector<IR::Inst*, 16> pending{phi};
++        std::unordered_set<const IR::Inst*> seen{phi};
++        for (size_t next = 0; next < pending.size(); ++next) {
++            if (pending.size() > 64) return std::nullopt;
++            IR::Inst* const current{pending[next]};
++            for (size_t arg = 0; arg < current->NumArgs(); ++arg) {
++                const IR::Value input{current->Arg(arg).Resolve()};
++                if (!input.IsImmediate() && input.InstRecursive()->GetOpcode() == IR::Opcode::Phi) {
++                    if (seen.insert(input.InstRecursive()).second) pending.push_back(input.InstRecursive());
++                    continue;
++                }
++                if (single && !(*single == input)) return std::nullopt;
++                single = input;
++            }
++        }
++        return single;
++    }
++    static IndirectForm Base(u32 bank) {
++        return IndirectForm{.bank = bank, .lo = 1, .hi = 0x10000};
++    }
++    static std::optional<IndirectForm> Add(IndirectForm a, IndirectForm b) {
++        if (a.bank && b.bank && *a.bank != *b.bank) return std::nullopt;
++        if (!a.bank) a.bank = b.bank;
++        a.lo += b.lo, a.hi += b.hi, a.imm += b.imm;
++        for (const IR::Value& term : b.terms) a.terms.push_back(term);
++        if (!a.lo && !a.hi) a.bank.reset();
++        return a;
++    }
++
++    Environment& env;
++    std::unordered_set<const IR::Inst*> visiting;
++    u32 steps{};
++};
++
++/// Global loads from an address the environment maps to a constant buffer become reads of
++/// that constant buffer (see Environment::IndirectConstantBank)
++void RewriteIndirectConstantLoads(Environment& env, IR::Program& program) {
++    if (program.stage != Stage::Compute) return;
++    for (IR::Block* const block : program.post_order_blocks) {
++        for (IR::Inst& inst : block->Instructions()) {
++            const IR::Opcode opcode{inst.GetOpcode()};
++            if (opcode != IR::Opcode::LoadGlobal32 && opcode != IR::Opcode::LoadGlobal64 &&
++                opcode != IR::Opcode::LoadGlobal128) {
++                continue;
++            }
++            const std::optional<LowAddrInfo> low{TrackLowAddress(&inst)};
++            if (!low) continue;
++            IndirectConstantTracker tracker{env};
++            const std::optional<IndirectForm> form{tracker.Evaluate(low->value)};
++            // B exactly once: lo = 1 and hi = 0x10000.
++            if (!form || !form->bank || form->lo != 1 || form->hi != 0x10000) continue;
++            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
++            struct {
++                u32 bank;
++                u32 imm;
++                std::optional<IR::U32> dynamic;
++            } offset{*form->bank, form->imm + static_cast<u32>(low->imm_offset), std::nullopt};
++            for (const IR::Value& term : form->terms)
++                offset.dynamic = offset.dynamic ? IR::U32{ir.IAdd(*offset.dynamic, IR::U32{term})} : IR::U32{term};
++            auto* const found{&offset};
++            if (found->imm & 3) continue;  // constant buffer reads are word aligned
++            const IR::U32 bank{ir.Imm32(found->bank)};
++            const auto at = [&](u32 extra) -> IR::U32 {
++                const IR::U32 imm{ir.Imm32(found->imm + extra)};
++                return found->dynamic ? IR::U32{ir.IAdd(*found->dynamic, imm)} : imm;
++            };
++            IR::Value replacement;
++            switch (opcode) {
++            case IR::Opcode::LoadGlobal32:
++                replacement = ir.GetCbuf(bank, at(0));
++                break;
++            case IR::Opcode::LoadGlobal64:
++                // One 64-bit read when it can be: a pointer read whole is what storage buffer tracking expects.
++                replacement = !found->dynamic && !(found->imm & 7)
++                                  ? ir.GetCbuf(bank, at(0), 64, false)
++                                  : ir.CompositeConstruct(ir.GetCbuf(bank, at(0)), ir.GetCbuf(bank, at(4)));
++                break;
++            default:
++                replacement = ir.CompositeConstruct(ir.GetCbuf(bank, at(0)), ir.GetCbuf(bank, at(4)),
++                                                    ir.GetCbuf(bank, at(8)), ir.GetCbuf(bank, at(12)));
++                break;
++            }
++            inst.ReplaceUsesWith(replacement);
++        }
++    }
++}
  } // Anonymous namespace
  
 -void GlobalMemoryToStorageBufferPass(IR::Program& program, const HostTranslateInfo& host_info) {
 +void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info) {
++    RewriteIndirectConstantLoads(env, program);
      StorageInfo info;
      for (IR::Block* const block : program.post_order_blocks) {
          for (IR::Inst& inst : block->Instructions()) {

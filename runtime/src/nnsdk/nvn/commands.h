@@ -480,6 +480,8 @@ uint64_t last_submit();
 // con los anteriores): los overlays que lo tocan toman la memoria del juego aunque los bytes no cambien (Xenoblade pone a 0
 // el desplazamiento del quad de las películas en cada frame y un draw lo vuelve a 1e5; la huella no veía el 0).
 void note_cpu_flush(uint64_t address, uint64_t size);
+// The same flush, for Switch 2 shader code still waiting in the game's staging memory (program.cpp, keep_nvn2_code).
+void nvn2_code_flushed(uint64_t address, uint64_t size);
 // Un NVNsync queda señalado al terminar ese envío (queue.cpp; FenceSync de la cola y del command buffer).
 void sync_signal_at(void* sync, uint64_t submit);
 // NVNevent (queue.cpp): el valor de 32 bits de un evento (nullptr si no está inicializado) y cómo lo cambia una señal

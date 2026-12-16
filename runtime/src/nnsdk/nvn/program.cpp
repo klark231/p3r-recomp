@@ -71,7 +71,7 @@ void start_warmup();
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
-constexpr uint32_t kKeyVersion = 19;  // 19: Switch 2 code copied at nvnProgramSetShaders (what was cached under a print was another shader); 18: GS de paso marcado (Translated::geometry_passthrough) y variante de captura de transform feedback (Xenoblade 3); 17: vertex shader en dos programas, VertexA + VertexB (glslc del SDK 8, Catherine: Full Body); 15: barreras condicionales en flujo uniforme, dentro (UniformBarrierPass; eden-zzzzzzzzz-barreras-uniformes.patch); 13: los image buffers llevan is_written e is_integer (texel buffers en el ejecutor); 12: Unreal Engine 5 (imágenes atómicas enteras, PRMT, IMUL32I, handles en memoria local; eden-zzzzzzz-unreal-engine-5.patch); 11: 11: la consulta de tamaño (TXQ) usa el descriptor de quien muestrea la misma textura (eden-zzzzzz-txq-comparte-descriptor.patch); 10: QuadBroadcast/QuadSwap sin subgrupos en la etapa = valor propio (eden-zzzzz-quad-sin-subgrupos.patch); 9: FSWZADD 0xD7 con operando U32 y sus usos sin QuadBroadcast por carril de gl_FragCoord (Castlevania); 3: gl_FragDepth sin convertir de DepthMode; 4: texturas enteras (Xenoblade); 5: transform feedback emulado; 6: derivadas gruesas (QuadBroadcast de FSWZADD 0xD7) como OpDPdx/yCoarse; 7: sin VariablePointersStorageBuffer en shaders sin storage buffers (eden-zzz-cas-solo-con-ssbo.patch); 8: F2I con abs en el bit 49 y neg en el 45 (eden-zzzz-f2i-abs-neg.patch)
+constexpr uint32_t kKeyVersion = 20;  // 20: Switch 2 compute reads its uniform buffer 13 table as c16 (IndirectConstantBank: pointers and texture/image handles tracked), USHF/UPRMT/TXQ.B/guarded ULOP3 lowering; 19: Switch 2 code copied at nvnProgramSetShaders (what was cached under a print was another shader); 18: GS de paso marcado (Translated::geometry_passthrough) y variante de captura de transform feedback (Xenoblade 3); 17: vertex shader en dos programas, VertexA + VertexB (glslc del SDK 8, Catherine: Full Body); 15: barreras condicionales en flujo uniforme, dentro (UniformBarrierPass; eden-zzzzzzzzz-barreras-uniformes.patch); 13: los image buffers llevan is_written e is_integer (texel buffers en el ejecutor); 12: Unreal Engine 5 (imágenes atómicas enteras, PRMT, IMUL32I, handles en memoria local; eden-zzzzzzz-unreal-engine-5.patch); 11: 11: la consulta de tamaño (TXQ) usa el descriptor de quien muestrea la misma textura (eden-zzzzzz-txq-comparte-descriptor.patch); 10: QuadBroadcast/QuadSwap sin subgrupos en la etapa = valor propio (eden-zzzzz-quad-sin-subgrupos.patch); 9: FSWZADD 0xD7 con operando U32 y sus usos sin QuadBroadcast por carril de gl_FragCoord (Castlevania); 3: gl_FragDepth sin convertir de DepthMode; 4: texturas enteras (Xenoblade); 5: transform feedback emulado; 6: derivadas gruesas (QuadBroadcast de FSWZADD 0xD7) como OpDPdx/yCoarse; 7: sin VariablePointersStorageBuffer en shaders sin storage buffers (eden-zzz-cas-solo-con-ssbo.patch); 8: F2I con abs en el bit 49 y neg en el 45 (eden-zzzz-f2i-abs-neg.patch)
 
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/sin_cache_spirv al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
@@ -1227,27 +1227,127 @@ bool nvn2_to_nvn_layout(const void* control, std::array<uint8_t, kControlBytes>&
 // held the last shader written. The code area (control +0x44 bytes) is copied there, once per content, and the stage
 // points at the copy, which stays for the whole run (variants read it too). snapshot_program leaves NVN2 stages alone.
 // <data>/sin_copia_codigo_nvn2: the game's memory, as NVN's code.
-void keep_nvn2_code(nvn::ProgramStage& stage) {
-    if (!stage.code || stage.code_size || !nvnshader::is_nvn2_control(stage.control) ||
-        NVN_FLAG("sin_copia_codigo_nvn2"))
-        return;
-    uint32_t length = 0;
-    memcpy(&length, static_cast<const uint8_t*>(stage.control) + 0x44, 4);
-    if (!length || length > 0x200000) return;
-    std::vector<uint8_t> code(length);
-    if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) return;
+//
+// Not always (0.13 dumps, 17 of 303): the staging held another shader at SetShaders (a pixel shader's code under a vertex
+// control, zeros). nvn2_code_fits checks what is there against the control (the program header's type for the stage,
+// compute without one, not all zeros); a stage that does not fit is left pending and copied when the game flushes that
+// memory (nvn2_code_flushed) or when the next program is set, if by then it fits. Logged either way.
+static bool nvn2_code_fits(const uint8_t* code, size_t size, const void* control) {
+    if (size < 0x100) return false;
+    const uint8_t stage = static_cast<const uint8_t*>(control)[0x56];
+    uint32_t sph = 0;
+    memcpy(&sph, code, 4);
+    const bool has_sph = ((sph >> 5) & 0x1f) == 4 && ((sph & 0x1f) == 1 || (sph & 0x1f) == 2);
+    if (stage == 5) {
+        if (has_sph) return false;
+    } else if (stage <= 1) {
+        if (!has_sph || (sph & 0x1f) != stage + 1u) return false;
+    }
+    const size_t first = stage == 5 ? 0 : 0x80;
+    for (size_t i = first; i < first + 0x80 && i < size; i++)
+        if (code[i]) return true;
+    return false;  // no instructions: nothing written there yet
+}
+
+namespace {
+struct PendingNvn2Code {
+    void* program;
+    uint64_t generation;
+    size_t index;
+    uint64_t address;
+    uint32_t length;
+};
+std::mutex g_nvn2_pending_mutex;
+std::vector<PendingNvn2Code> g_nvn2_pending;
+
+const std::vector<uint8_t>* keep_nvn2_bytes(std::vector<uint8_t>&& code) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (uint8_t b : code) h = (h ^ b) * 0x100000001b3ULL;
     static std::mutex m;
     static std::unordered_multimap<uint64_t, std::unique_ptr<std::vector<uint8_t>>> kept;
     std::lock_guard lock(m);
-    const std::vector<uint8_t>* copy = nullptr;
     const auto [first, last] = kept.equal_range(h);
-    for (auto it = first; it != last && !copy; ++it)
-        if (*it->second == code) copy = it->second.get();
-    if (!copy) copy = kept.emplace(h, std::make_unique<std::vector<uint8_t>>(std::move(code)))->second.get();
+    for (auto it = first; it != last; ++it)
+        if (*it->second == code) return it->second.get();
+    return kept.emplace(h, std::make_unique<std::vector<uint8_t>>(std::move(code)))->second.get();
+}
+
+uint32_t nvn2_code_length(const nvn::ProgramStage& stage) {
+    uint32_t length = 0;
+    memcpy(&length, static_cast<const uint8_t*>(stage.control) + 0x44, 4);
+    return length && length <= 0x200000 ? length : 0;
+}
+
+// Pending stages whose memory may hold their code now: copied if it fits. With the mutex held.
+void retry_pending_nvn2_code(uint64_t address, uint64_t size, const char* when) {
+    for (auto it = g_nvn2_pending.begin(); it != g_nvn2_pending.end();) {
+        if (size && (it->address + it->length <= address || it->address >= address + size)) {
+            ++it;
+            continue;
+        }
+        nvn::Program* p = g_programs.get(it->program);
+        if (!p || p->generation != it->generation || it->index >= p->stages.size() || p->stages[it->index].tried) {
+            it = g_nvn2_pending.erase(it);  // set again, finalized or already translated from the game's memory
+            continue;
+        }
+        nvn::ProgramStage& stage = p->stages[it->index];
+        std::vector<uint8_t> code(it->length);
+        if (safe_copy(code.data(), reinterpret_cast<const void*>(it->address), it->length) != it->length ||
+            !nvn2_code_fits(code.data(), code.size(), stage.control)) {
+            ++it;
+            continue;
+        }
+        const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));
+        stage.code = reinterpret_cast<uint64_t>(copy->data());
+        stage.code_size = copy->size();
+        static std::atomic<int> logged{0};
+        if (nvn::first_times(logged, 16))
+            NVN_LOG("NVN2: the code of stage %zu of program %p is in %#llx now (%s): copied\n", it->index, it->program,
+                    static_cast<unsigned long long>(it->address), when);
+        it = g_nvn2_pending.erase(it);
+    }
+}
+}  // namespace
+
+// Returns false when the stage is left pending (its memory held something else).
+bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stages, int k) {
+    if (!stage.code || stage.code_size || !nvnshader::is_nvn2_control(stage.control) ||
+        NVN_FLAG("sin_copia_codigo_nvn2"))
+        return true;
+    const uint32_t length = nvn2_code_length(stage);
+    if (!length) return true;
+    std::vector<uint8_t> code(length);
+    if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) return true;
+    if (!nvn2_code_fits(code.data(), code.size(), stage.control)) {
+        static std::atomic<int> logged{0};
+        if (nvn::first_times(logged, 24)) {
+            std::string others;
+            char b[96];
+            for (int j = 0; j < count; j++) {
+                uint32_t word = 0;
+                safe_copy(&word, reinterpret_cast<const void*>(stages[j].code), 4);
+                snprintf(b, sizeof b, " [%d] %#llx empieza por %08x", j, static_cast<unsigned long long>(stages[j].code),
+                         word);
+                others += b;
+            }
+            uint32_t sph = 0;
+            memcpy(&sph, code.data(), 4);
+            NVN_LOG("NVN2: nvnProgramSetShaders, etapa %d (control de etapa %u, %u bytes, hilo %ld): el código en %#llx "
+                    "no es el suyo (empieza por %08x); queda pendiente. Etapas:%s\n",
+                    k, static_cast<const uint8_t*>(stage.control)[0x56], length, static_cast<long>(gettid()),
+                    static_cast<unsigned long long>(stage.code), sph, others.c_str());
+        }
+        return false;
+    }
+    const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));
     stage.code = reinterpret_cast<uint64_t>(copy->data());
     stage.code_size = copy->size();
+    return true;
+}
+
+void nvn2_code_flushed_here(uint64_t address, uint64_t size) {
+    std::lock_guard lock(g_nvn2_pending_mutex);
+    if (!g_nvn2_pending.empty()) retry_pending_nvn2_code(address, size, "al vaciar la caché");
 }
 
 const void* keep_control(const void* control) {
@@ -1999,17 +2099,30 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
     // Del código solo se apunta la dirección: el juego puede terminar de escribirlo después (NVN lo lee
     // al dibujar), así que la etapa es del executor la primera vez que se enlaza; la precarga la deja traducida antes.
     // La sección de control se copia ya (keep_control): es ahora cuando NVN la lee, y después puede no estar.
+    {  // NVN2: stages left pending by an earlier call may find their code before this one copies its own
+        std::lock_guard lock(g_nvn2_pending_mutex);
+        if (!g_nvn2_pending.empty()) retry_pending_nvn2_code(0, 0, "en el siguiente nvnProgramSetShaders");
+    }
+    std::vector<size_t> pending;
     for (int k = 0; k < count; k++) {
         p->stages[k].code = stages[k].code;
         p->stages[k].game_control = stages[k].control;
         p->stages[k].control = keep_control(stages[k].control);
-        keep_nvn2_code(p->stages[k]);  // NVN2: the code is only there now
+        if (!keep_nvn2_code(p->stages[k], count, stages, k)) pending.push_back(k);  // NVN2: the code is only there now
     }
-    for (int k = 0; k < count; k++) prefetch(p->stages[k].code, p->stages[k].control);  // traducidas antes del primer draw
+    for (int k = 0; k < count; k++)  // traducidas antes del primer draw
+        if (std::find(pending.begin(), pending.end(), static_cast<size_t>(k)) == pending.end())
+            prefetch(p->stages[k].code, p->stages[k].control);
     // Única en toda la ejecución: un Program nuevo puede reutilizar la memoria de otro ya finalizado, y las
     // cachés del ejecutor (pipelines, layouts, sets) van por (ProgramStage*, generación).
     static std::atomic<uint64_t> serial{0};
     p->generation = ++serial;
+    if (!pending.empty()) {
+        std::lock_guard lock(g_nvn2_pending_mutex);
+        if (g_nvn2_pending.size() > 256) g_nvn2_pending.erase(g_nvn2_pending.begin(), g_nvn2_pending.begin() + 128);
+        for (size_t k : pending)
+            g_nvn2_pending.push_back({program, p->generation, k, p->stages[k].code, nvn2_code_length(p->stages[k])});
+    }
     return 1;
 }
 // Etiquetas para herramientas de depuración de GPU: sin VK_EXT_debug_utils en el Adreno no hay quien las lea.
@@ -2053,3 +2166,7 @@ NVN_PROC(nvnProgramSetShaders);
 NVN_PROC(nvnProgramSetShadersExt);
 NVN_PROC(nvnProgramSetSubroutineLinkage);
 NVN_PROC(nvnProgramSetSampleShading);
+
+// See keep_nvn2_code: the game wrote [address, address + size) for the GPU (nvnMemoryPoolFlushMappedRange,
+// nvnBufferFlushMappedRange, nn::os::FlushDataCache: note_cpu_flush).
+void nvn::nvn2_code_flushed(uint64_t address, uint64_t size) { nvn2_code_flushed_here(address, size); }

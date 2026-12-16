@@ -69,6 +69,19 @@ an NVN section has them, so the rest of the runtime reads both alike. Vertex, pi
 NVN2 consumes a stage's code in `nvnProgramSetShaders`, as NVN does its control section: the game writes every shader
 to the same staging memory and writes the next one over it right after, so `program.cpp` (`keep_nvn2_code`) copies the
 code area there and the stage points at the copy. The translator refuses code that isn't the control section's stage.
+Sometimes the staging holds another shader at that moment (a pixel shader's code under a vertex control, zeros): such
+a stage is logged and left pending, and copied when the game flushes that memory or sets the next program, if its code
+is there by then.
+
+Compute shaders have only eight constant banks on this hardware: uniform buffers 0..4 are `c3`..`c7`, and NVN2 leaves
+the address and size of each later one *i* at `c0[0x10 + 16·i]`. Unreal's uniform buffer 13 (the one graphics shaders
+read as `c16`) holds raw buffer pointers and texture and image handles, so every compute shader reads it through
+`c0[0xe0]` and then follows what it finds there. Eden's global-memory pass first rewrites those loads as reads of
+bank 3 + *i* (`Environment::IndirectConstantBank`, `RewriteIndirectConstantLoads`, which also sees through the 16-bit
+split multiplies and the loop Phis of the lowered code); the pointers and handles in it are then tracked like any other
+constant buffer value, and the executor binds them as in graphics (`pointer_storage`, `resolve_bindless`, and
+`resolve_image` for image handles in a game uniform buffer). Before this, the GPU-scene upload that fills the static
+meshes' per-primitive data dropped every memory access, and 13 of the 14 compute shaders seen did not translate.
 
 Every Switch 2 shader the game binds is saved once to `<data>/switch2_shaders/<print>.ctl` and `.code` (the bug report
 carries them), and `CTRL=<print>.ctl shadertool <print>.code` translates one away from the phone.

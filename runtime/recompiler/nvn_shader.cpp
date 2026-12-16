@@ -251,6 +251,18 @@ public:
     // NVN2: the lowered code copies registers between its banks (uniform registers, shadow copies) and maps the native
     // targets of indirect branches to its own addresses.
     bool HasNativeRegisterCopies() const override { return nvn2_ != nullptr; }
+    // NVN2 compute: uniform buffers 0..4 are the banks c3..c7, the rest are read through their address in the driver bank,
+    // c0[0x10 + 16·i] (P3R: Unreal's uniform buffer 13, the one with raw buffer pointers and texture handles, at
+    // c0[0xe0]; the same buffer graphics shaders read as c16). Those loads become reads of bank 3 + i, so the runtime binds
+    // that uniform buffer and the pointers and handles in it are tracked as in graphics.
+    std::optional<u32> IndirectConstantBank(u32 index, u32 offset) const override {
+        if (!nvn2_ || !nvn2_->compute || index != 0 || offset < kNvn2ComputeUniformTable ||
+            (offset - kNvn2ComputeUniformTable) % 16)
+            return std::nullopt;
+        const u32 buffer = (offset - kNvn2ComputeUniformTable) / 16;
+        if (buffer < 5 || 3 + buffer >= 18) return std::nullopt;  // banks c0..c17 (Translated::constant_buffer_used)
+        return 3 + buffer;
+    }
     u32 TranslateProgramAddress(u32 address) const override {
         if (!nvn2_) return address;
         if (const auto translated = Shader::Ampere::NativeProgramAddress(nvn2_->words, address)) return *translated;

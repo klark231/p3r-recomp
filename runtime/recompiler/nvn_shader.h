@@ -249,6 +249,8 @@ struct Options {
 // 6 task, 7 mesh), the compute thread group at +0x58 (three u32) and shared memory at +0x64.
 constexpr uint32_t kNvn2ControlVersion = 0xc9;
 constexpr uint32_t kNvn2ControlSize = 0xd8;
+// NVN2 compute: address and size of uniform buffer i (from 5 on; 0..4 are the banks c3..c7) at c0[this + 16·i].
+constexpr uint32_t kNvn2ComputeUniformTable = 0x10;
 bool is_nvn2_control(const void* control);
 
 // Banco ficticio de las texturas que añade logic_or_targets (los de Maxwell van de 0 a 17).

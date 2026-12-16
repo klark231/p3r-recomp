@@ -191,8 +191,8 @@ int main(int argc, char** argv) {
         if (r.kind == nvnshader::Resource::UniformBuffer)
             std::printf("  binding %u: ubo c%u\n", r.binding, r.cbuf_index);
         else
-            std::printf("  %sbinding %u: %s%s, handle en c%u[0x%x]%s%s\n", r.set ? "set 1 " : "", r.binding, kKinds[r.kind],
-                        r.is_integer ? " entera" : "",
+            std::printf("  %sbinding %u: %s%s%s, handle en c%u[0x%x]%s%s\n", r.set ? "set 1 " : "", r.binding, kKinds[r.kind],
+                        r.is_integer ? " entera" : "", r.is_written ? " escrito" : "",
                         r.cbuf_index, r.cbuf_offset,
                         r.count > 1 || r.handle_and_mask != ~0u || r.handle_or
                             ? [&] {

@@ -709,6 +709,8 @@ void nvnCommandBufferBindTexture(void* cmd, int stage, int index, uint64_t handl
     record(cmd, cmd::BindTexture{stage, index, handle, true});
 }
 void nvnCommandBufferBindSeparateSampler(void* cmd, int stage, int index, uint64_t handle) {
+    // nvnDeviceGetSeparateSamplerHandle gives the id << 20 (the hardware's handle); the executor keeps ids
+    if (handle >= (uint64_t{1} << 20) && handle != ~uint64_t{0}) handle >>= 20;
     record(cmd, cmd::BindSampler{stage, index, handle});
 }
 void nvnCommandBufferBindTextures(void* cmd, int stage, int first, int count, const uint64_t* handles) {

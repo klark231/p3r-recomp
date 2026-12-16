@@ -1133,7 +1133,13 @@ void nvnSamplerPoolSetDebugLabel(void*, const char*) {}
 // --- Handles: separados = id; combinado = sampler << 32 | textura (los resuelve el ejecutor) ---
 
 uint64_t nvnDeviceGetSeparateTextureHandle(const void*, int texture_id) { return static_cast<uint32_t>(texture_id); }
-uint64_t nvnDeviceGetSeparateSamplerHandle(const void*, int sampler_id) { return static_cast<uint32_t>(sampler_id); }
+// The separate sampler handle is the hardware's: the id << 20, where a combined handle has it. Shaders put the two
+// handles together on the GPU: Persona 3 Reload's NVN2 shaders OR the words as they are (ULDC c16[0x20], c16[0x30];
+// ULOP3 a | b). With the bare id the sampler landed on the texture id (0x1067 | 0x100: texture 0x1167, which isn't
+// there; the scene's composite read 0xfee, a 480x1 table, for 0xfe0). nvnCommandBufferBindSeparateSampler takes either.
+uint64_t nvnDeviceGetSeparateSamplerHandle(const void*, int sampler_id) {
+    return static_cast<uint64_t>(static_cast<uint32_t>(sampler_id)) << 20;
+}
 uint64_t nvnDeviceGetTextureHandle(const void*, int texture_id, int sampler_id) {
     return uint64_t{static_cast<uint32_t>(sampler_id)} << 32 | static_cast<uint32_t>(texture_id);
 }

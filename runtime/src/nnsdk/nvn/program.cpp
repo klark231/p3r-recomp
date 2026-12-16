@@ -1249,6 +1249,7 @@ struct PendingNvn2Code {
     size_t index;
     uint64_t address;
     uint32_t length;
+    std::chrono::steady_clock::time_point since;
 };
 std::mutex g_nvn2_pending_mutex;
 std::vector<PendingNvn2Code> g_nvn2_pending;
@@ -1316,13 +1317,15 @@ bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stage
     std::vector<uint8_t> code(length);
     if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) return true;
     if (!nvn2_code_fits(code.data(), code.size(), stage.control)) {
-        // The code the control describes often turns up there moments later (0.15 logs: copied at a later call). Wait
-        // for it a little, re-reading: up to 25 ms, once per stage; code another stage was given doesn't count.
+        // The code the control describes often turns up there moments later. A pixel shader's does while this call
+        // waits (0.2-0.6 ms in the 0.16 logs); a vertex shader's never does: the game writes it after the call returns,
+        // on this same thread (main+0x4022c5c), so it is left to nvn2_code_poller and the next calls. Wait up to 3 ms;
+        // code another stage was given doesn't count.
         // <data>/sin_espera_codigo_nvn2: no wait.
         const auto start = std::chrono::steady_clock::now();
         bool arrived = false;
         if (!NVN_FLAG("sin_espera_codigo_nvn2")) {
-            while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(25)) {
+            while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(3)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
                 if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) break;
                 if (nvn2_code_fits(code.data(), code.size(), stage.control) &&
@@ -1375,6 +1378,25 @@ bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stage
     stage.code = reinterpret_cast<uint64_t>(copy->data());
     stage.code_size = copy->size();
     return true;
+}
+
+// The game writes a vertex shader's code just after nvnProgramSetShaders returns, and the next shader goes over it soon
+// after: a thread re-reads the pending stages every 0.25 ms while there are any, so the copy is taken in between. A
+// stage still pending after 250 ms is left to the next calls and to its first use (ensure_translated).
+std::condition_variable g_nvn2_poll_cv;
+void nvn2_code_poller() {
+    std::unique_lock lock(g_nvn2_pending_mutex);
+    for (;;) {
+        g_nvn2_poll_cv.wait(lock, [] { return !g_nvn2_pending.empty(); });
+        retry_pending_nvn2_code(0, 0, "al sondear");
+        const auto now = std::chrono::steady_clock::now();
+        bool young = false;
+        for (const PendingNvn2Code& p : g_nvn2_pending) young |= now - p.since < std::chrono::milliseconds(250);
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+        lock.lock();
+        if (!young) g_nvn2_poll_cv.wait_for(lock, std::chrono::milliseconds(20));  // only old ones: now and then
+    }
 }
 
 void nvn2_code_flushed_here(uint64_t address, uint64_t size) {
@@ -1552,6 +1574,27 @@ bool deferrable(uint64_t print) { return deferrable_prints().count(print) != 0; 
 // 14-25 ms en NvnSubmit, 28-70 por cada 10 s del combate en frío. El ejecutor solo lo pide cuando los targets enlazados se
 // pintan cada frame, y no enlaza ninguna etapa del programa mientras falte alguna (sus draws no se dibujan).
 bool nvn::ensure_translated(ProgramStage& stage, bool defer_graphics) {
+    // Switch 2: a stage whose code isn't there yet (pending in keep_nvn2_code) isn't translated from what is: its draws
+    // wait (skipped) while the poller looks for it, up to kNvn2CodeUses first uses. <data>/sin_espera_codigo_nvn2: no wait.
+    if (!stage.tried && !stage.code_size && stage.code && stage.control &&
+        nvnshader::is_nvn2_control(stage.control) && stage.nvn2_code_waits < kNvn2CodeUses &&
+        !NVN_FLAG("sin_espera_codigo_nvn2")) {
+        // With the poller's mutex: it may be giving the stage its copy right now (code and code_size together).
+        std::lock_guard lock(g_nvn2_pending_mutex);
+        if (!stage.code_size) {
+            const uint32_t length = nvn2_code_length(stage);
+            std::vector<uint8_t> code(length);
+            if (!length || safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length ||
+                !nvnshader::nvn2_code_matches(code.data(), code.size(), static_cast<const uint8_t*>(stage.control))) {
+                if (++stage.nvn2_code_waits == kNvn2CodeUses)
+                    NVN_LOG("NVN2: el código de una etapa no apareció en %d usos: se traduce lo que hay\n", kNvn2CodeUses);
+                return false;
+            }
+            const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));  // there now: ours from here on
+            stage.code = reinterpret_cast<uint64_t>(copy->data());
+            stage.code_size = copy->size();
+        }
+    }
     if (!stage.tried) {
         set_stage_constants(stage);
         defer_graphics = defer_graphics && !NVN_FLAG("sin_aplazar_graficos");
@@ -2157,8 +2200,12 @@ static nvn::Boolean set_shaders(void* program, int count, const ShaderData* stag
         if (pending.empty()) return 1;
         if (g_nvn2_pending.size() > 256) g_nvn2_pending.erase(g_nvn2_pending.begin(), g_nvn2_pending.begin() + 128);
         for (size_t k : pending)
-            g_nvn2_pending.push_back({program, p->generation, k, p->stages[k].code, nvn2_code_length(p->stages[k])});
+            g_nvn2_pending.push_back({program, p->generation, k, p->stages[k].code, nvn2_code_length(p->stages[k]),
+                                      std::chrono::steady_clock::now()});
+        static std::once_flag poller;
+        std::call_once(poller, [] { std::thread(nvn2_code_poller).detach(); });
     }
+    g_nvn2_poll_cv.notify_one();
     return 1;
 }
 // Etiquetas para herramientas de depuración de GPU: sin VK_EXT_debug_utils en el Adreno no hay quien las lea.

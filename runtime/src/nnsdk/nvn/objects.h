@@ -245,6 +245,7 @@ struct DescriptorPool {
     std::vector<Sampler*> samplers;          // pool de samplers: id -> sampler
 };
 
+constexpr int kNvn2CodeUses = 600;  // see ProgramStage::nvn2_code_waits
 struct ProgramStage {
     // Geometry shader de la compactación de NieR (pre-pase de profundidad): escribe la lista de triángulos visibles y sus
     // argumentos indirectos, que ya no usamos (el pase de color dibuja la malla entera, ver culled_draws_).
@@ -265,6 +266,9 @@ struct ProgramStage {
     uint64_t constants = 0;
     uint32_t constants_size = 0;
     bool tried = false;
+    // Switch 2: first uses that found the code still not there (keep_nvn2_code left the stage pending); the draws are
+    // skipped meanwhile, and after nvn::kNvn2CodeUses of them the stage is translated from whatever is there.
+    uint16_t nvn2_code_waits = 0;
     nvnshader::Translated shader;
     // ¿El módulo lee gl_VertexIndex? -1: sin mirar (Executor::reads_vertex_index). Esos draws no desplazan su ventana de
     // vértices.

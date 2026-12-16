@@ -6926,8 +6926,10 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     // (the field's at start-up, so from the next start): sombras_minima at a quarter of its size, sombras_baja at half,
     // sombras_media at 3/4. The game
     // samples it with normalized coordinates, so only the framebuffer, the viewport and the scissor follow (as sombras_2x).
+    // Persona 3 Reload's (Unreal's shadow depth atlas): D32, 6144x2048, side by side (three 2048 cells).
     t.shadow_atlas = format == VK_FORMAT_D32_SFLOAT && target == kTarget2D && t.desc.levels <= 1 && t.desc.samples <= 1 &&
-                     t.desc.width >= 512 && t.desc.height == 3 * t.desc.width;
+                     ((t.desc.width >= 512 && t.desc.height == 3 * t.desc.width) ||
+                      (t.desc.height >= 512 && t.desc.width == 3 * t.desc.height));
     // God Eater 3's shadow cascades: one D16 2D array (1024x1024, 3 layers), a cascade per layer, nearest first, cleared
     // once a frame and drawn a pass per layer, read with a plain sampler (the shader compares). The same settings apply,
     // by layer instead of by height.
@@ -13529,7 +13531,10 @@ void Executor::draw(const cmd::Draw& in) {
     // far ones lose their casters, and stay as the game resets them each frame (a 4-vertex strip over the cascade, kept:
     // without it the cascade keeps what it held, and the far shadows went black when it was cut away). Past the kept
     // cascades nothing is shadowed. A field frame: 289 draws in the nearest, 1016 in the middle, 641 in the far one.
-    if (st_.rt.count == 0 && st_.rt.depth && st_.rt.depth->shadow_atlas && st_.viewport.height > 0.0f) {
+    // (Only for atlases stacked top to bottom and cascade arrays: P3R's side-by-side Unreal atlas holds what Unreal puts
+    // there, not a fixed cascade order, and keeps all its draws.)
+    if (st_.rt.count == 0 && st_.rt.depth && st_.rt.depth->shadow_atlas && st_.viewport.height > 0.0f &&
+        st_.rt.depth->desc.width != 3 * st_.rt.depth->desc.height) {
         const int keep = NVN_FLAG("sombras_una_cascada") ? 1 : NVN_FLAG("sombras_dos_cascadas") ? 2 : 3;
         // In the cascade array (God Eater 3) the cascade is the layer drawn; its layers are cleared, not reset by a strip
         // (a cut layer stays cleared: nothing shadowed there).

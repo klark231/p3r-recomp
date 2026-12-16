@@ -72,8 +72,11 @@ code area there and the stage points at the copy. The translator refuses code th
 Sometimes the staging holds another shader at that moment (a pixel shader's code under a vertex control, zeros; the
 game sets programs from several threads at once): `nvn2_code_matches` checks the code against its control section (the
 SPH of the stage, compute without one, and the closing self-branch where the control's length says), true for every
-good shader of the dumps and false for every bad one. A stage that fails first waits up to 25 ms for its code to turn up (it often does: the call comes before the code is
-complete there), logging how long it took and the game's call site; one whose code doesn't come is logged and left pending, and copied when
+good shader of the dumps and false for every bad one. A stage that fails first waits up to 3 ms for its code to turn up (a pixel shader's does, in 0.2-0.6 ms), logging how long
+it took and the game's call site; a vertex shader's is written by the same thread after the call returns
+(main+0x4022c5c), so the stage is left pending: a thread re-reads the pending stages every 0.25 ms to catch the code before
+the next shader goes over it, and its first uses skip the draw instead of translating what is there (up to 600 uses).
+Pending stages are also copied when
 the game flushes that memory or after the next program is set, if its own code is there by then (code another stage
 was given is refused).
 

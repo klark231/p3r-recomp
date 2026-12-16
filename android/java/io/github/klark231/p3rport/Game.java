@@ -19,7 +19,10 @@ final class Game {
     // .ucas). The base game's RomFS is nearly empty: the update carries the whole game, so this is the update's RomFS.
     static final String ROMFS_MARKER = "xrd777";  // relative to the RomFS root
     static final String UPDATE_MARKER = null;  // only present with the update applied (null: not checked)
-    static final String DLC_MARKER = null;  // in the root of each DLC RomFS; ? and * allowed (null: no DLC yet)
+    // In the root of each DLC RomFS (? and * allowed). Persona 3 Reload's DLC RomFS hold only an empty file named after
+    // the DLC (dlc_01_p4_yasogami_costume … dlc_110_sound_track_bundle): what they unlock is in the update already, the
+    // game only asks which are installed (nn::aoc) and mounts them. Index = title ID - 040091C0232EF000 (1 .. 110).
+    static final String DLC_MARKER = "dlc_*";
     // Files the ExeFS folder must contain besides main and main.npdm (the game's own libraries, loaded as they are):
     // subsdk0 is the movie player (NintendoSDK_movie).
     static final String[] EXEFS_EXTRA = {"subsdk0"};

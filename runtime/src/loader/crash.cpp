@@ -1,6 +1,8 @@
 #include "loader/crash.h"
 
+#include <dirent.h>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -11,6 +13,7 @@
 #include <cstdint>
 #include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "loader/imports.h"
@@ -109,6 +112,25 @@ void on_crash(int sig, siginfo_t* info, void* ctx) {
         fp = frame[0];
     }
     fflush(out);
+    // Unreal's hang detector (FHeartBeatThread) ends the game on purpose when the game thread stops answering: a write
+    // to address 3 (code 0xE0000002 in w9). The thread that crashed is only the messenger, so every thread of the
+    // process is dumped too (each in its own handler, as the watchdog's snapshots), to show what the game thread was
+    // stuck on.
+    if (!snapshot && sig == SIGSEGV && reinterpret_cast<uintptr_t>(info->si_addr) == 3) {
+        fprintf(out, "=== Unreal's hang detector: every thread follows ===\n");
+        fflush(out);
+        if (DIR* dir = opendir("/proc/self/task")) {
+            const pid_t self = gettid();
+            while (dirent* e = readdir(dir)) {
+                const pid_t tid = atoi(e->d_name);
+                if (tid <= 0 || tid == self) continue;
+                syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
+                usleep(40'000);
+            }
+            closedir(dir);
+        }
+        usleep(200'000);
+    }
     if (!snapshot) {
         if (g_crash_log_drain) g_crash_log_drain();
         _exit(128 + sig);

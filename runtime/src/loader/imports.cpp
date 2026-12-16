@@ -136,6 +136,16 @@ uint64_t resolve_import(const ElfSym& s, const Module* sdk) {
         g_counts.host++;
         return reinterpret_cast<uint64_t>(it->second);
     }
+    // The C math library as it is: libm's functions are pure (numbers in, numbers out, the same AArch64 calling
+    // convention on the Switch and on Android), so any one the game imports and this runtime doesn't give is bionic's
+    // (Persona 3 Reload imports floor, truncf, fmaxf…; a stub returned garbage numbers).
+    if (s.type == 2 /* STT_FUNC */ || s.type == 0 /* STT_NOTYPE */) {
+        static void* const libm = dlopen("libm.so", RTLD_NOW | RTLD_NOLOAD);
+        if (void* p = libm ? dlsym(libm, s.name.c_str()) : nullptr) {
+            g_counts.host++;
+            return reinterpret_cast<uint64_t>(p);
+        }
+    }
     if (s.bind == STB_WEAK) {
         g_counts.weak++;
         return 0;

@@ -43,7 +43,8 @@ final class DumpScanner {
     }
 
     // Id de título en un nombre de carpeta (las herramientas de extracción lo ponen: "... (0100…3001) (RomFS)").
-    private static final Pattern TITLE_ID = Pattern.compile("(?i)(?<![0-9a-f])(01[0-9a-f]{14})(?![0-9a-f])");
+    // A title ID: 01… on the Switch, 04… on the Switch 2 (Persona 3 Reload's DLC are 040091C0232EF001 and up)
+    private static final Pattern TITLE_ID = Pattern.compile("(?i)(?<![0-9a-f])(0[14][0-9a-f]{14})(?![0-9a-f])");
     private static final int MAX_DEPTH = 8, MAX_DIRS = 50000;
 
     private final Result result = new Result();
@@ -242,6 +243,20 @@ final class DumpScanner {
         boolean present = r.ready() && new File(r.exefs, "main").isFile() && new File(r.romfs, romfsCheck).exists()
                 && missingExefsFile(new File(r.exefs)) == null;
         if (!present) return null;
+        // No DLC in what was saved (a scan from before this game knew its DLC): the dump's folder is looked through once
+        // more for them, and what turns up is saved, so they come without choosing the game folder again.
+        if (r.dlc.isEmpty() && Game.DLC_MARKER != null) {
+            File dump = new File(r.romfs).getParentFile();
+            Result again = dump != null ? scan(dump) : null;
+            if (again != null && !again.dlc.isEmpty()) {
+                r.dlc.putAll(again.dlc);
+                try {
+                    writePaths(data, r);
+                } catch (IOException e) {
+                    // kept for this start only
+                }
+            }
+        }
         // La versión, como al buscar: por el build ID del main (rutas.txt no la guarda). Sin esto la pantalla decía
         // "versión no probada" desde el segundo arranque también con una versión probada.
         byte[] nso = read(new File(r.exefs, "main"), 0x60);

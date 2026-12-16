@@ -396,6 +396,10 @@ void nvnCommandBufferSetCommandMemoryCallbackEnabled(void* cmd, nvn::Boolean ena
     if (CommandBuffer* cb = g_command_buffers.get(cmd)) cb->command_callback_enabled = enabled != 0;
 }
 
+// NVN2 (Switch 2): how the recording is kept (0, the default, is the only mode the game uses so far); commands are
+// recorded the same way here whatever it is
+void nvnCommandBufferSetRecordingMode(void*, int) {}
+
 void nvnCommandBufferBeginRecording(void* cmd) {
     // Interruptores: una vez por grabación, no por comando.
     const bool recycle = !NVN_FLAG("sin_reciclar");
@@ -1063,6 +1067,7 @@ NVN_PROC(nvnCommandBufferGetCommandMemoryUsed);
 NVN_PROC(nvnCommandBufferGetControlMemoryUsed);
 NVN_PROC(nvnCommandBufferSetMemoryCallback);
 NVN_PROC(nvnCommandBufferSetMemoryCallbackData);
+NVN_PROC(nvnCommandBufferSetRecordingMode);
 NVN_PROC(nvnCommandBufferBeginRecording);
 NVN_PROC(nvnCommandBufferEndRecording);
 NVN_PROC(nvnCommandBufferSetRenderTargets);

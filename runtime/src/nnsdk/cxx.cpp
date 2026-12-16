@@ -613,6 +613,11 @@ void _ZNSt3__113random_deviceC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9all
                                                                                             const String*) {
     new (self) Mt19937();
 }
+// (the base-object constructor too: Persona 3 Reload calls that one)
+void _ZNSt3__113random_deviceC2ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE(void* self,
+                                                                                            const String*) {
+    new (self) Mt19937();
+}
 void _ZNSt3__113random_deviceD1Ev(void*) {}
 unsigned _ZNSt3__113random_deviceclEv(void* self) { return (*static_cast<Mt19937*>(self))(); }
 

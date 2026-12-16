@@ -94,6 +94,20 @@ void DestroyLayer(Layer*) {}
 enum ScalingMode : int {};
 Result SetLayerScalingMode(Layer*, ScalingMode) { return ResultSuccess; }
 
+// --- Switch 2 display (Persona 3 Reload, SDK 19) ---
+// HDR: the phone's window is SDR here, so no HDR output (Unreal then keeps its SDR path).
+enum HdrOutputFormat : int {};
+Result QueryDisplayHdrStatus(bool* enabled, HdrOutputFormat* format, unsigned short* max_luminance, const Display*) {
+    if (enabled) *enabled = false;
+    if (format) *format = HdrOutputFormat{};
+    if (max_luminance) *max_luminance = 0;
+    return ResultSuccess;
+}
+// Variable refresh and the extended swap interval (frames to hold each picture): the presenter paces frames itself
+// (nvn/window.cpp), so these are taken and kept as they are.
+Result SetDisplayVrrCapability(Display*, bool) { return ResultSuccess; }
+Result SetLayerExtendedSwapInterval(Layer*, int, int) { return ResultSuccess; }
+
 // --- Historial de frames ----------------------------------------------------------------------------------------------
 // Unreal Engine sigue con él cuándo llega a pantalla cada frame que presenta (su "flip tracking", main+0x144b3e0):
 // antes de presentar pide el número del último frame (el suyo será el siguiente) y un hilo, en cada vsync, lista el

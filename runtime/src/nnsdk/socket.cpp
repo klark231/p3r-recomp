@@ -883,6 +883,8 @@ Result Initialize(void*, unsigned long pool_size, unsigned long, int concurrency
     return ResultSuccess;
 }
 Result Finalize() { return ResultSuccess; }
+// (always: the phone's own sockets need no setup; Unreal asks before it initializes, Persona 3 Reload)
+bool IsInitialized() { return true; }
 
 int GetLastErrno() { return errno; }
 Errno GetLastError() { return static_cast<Errno>(errno); }

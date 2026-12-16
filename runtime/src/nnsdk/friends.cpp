@@ -46,6 +46,9 @@ constexpr Result kResultNotCalled{121 | (7 << 9)};
 
 }  // namespace
 
+// The allocator for friends' own data: nothing here allocates on the game's behalf (Persona 3 Reload sets one)
+void SetAllocator(void* (*)(unsigned long), void (*)(void*, unsigned long)) {}
+
 class FriendPresence {
 public:
     PresenceStatus GetStatus() const;

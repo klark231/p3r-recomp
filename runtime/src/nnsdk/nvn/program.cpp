@@ -104,7 +104,7 @@ void dump_code(uint64_t code, const std::string& name) {
 }
 
 // Switch 2 shaders, kept for working on the translator away from the phone: each one the game binds, once, as
-// <data>/nvn2_shaders/<print>.ctl (its NVN2 control section, 0xd8 bytes) and <print>.code (the code area: SPH,
+// <data>/switch2_shaders/<print>.ctl (its NVN2 control section, 0xd8 bytes) and <print>.code (the code area: SPH,
 // instructions and c1). The bug report carries the folder. At most 4096 shaders and 96 MB; <data>/no_nvn2_dump: none.
 void dump_nvn2(uint64_t print, const void* control, uint64_t code, size_t bound) {
     static std::mutex m;
@@ -120,7 +120,7 @@ void dump_nvn2(uint64_t print, const void* control, uint64_t code, size_t bound)
     std::lock_guard lock(m);
     if (done.size() >= 4096 || bytes + n > (96u << 20) || !done.insert(print).second) return;
     const char* data = getenv("NIER_DATA");
-    const std::string dir = std::string(data ? data : "/sdcard/NieR") + "/nvn2_shaders";
+    const std::string dir = std::string(data ? data : "/sdcard/NieR") + "/switch2_shaders";
     mkdir(dir.c_str(), 0775);
     char name[40];
     snprintf(name, sizeof name, "/%016llx", static_cast<unsigned long long>(print));
@@ -1200,6 +1200,34 @@ bool nvn2_to_nvn_layout(const void* control, std::array<uint8_t, kControlBytes>&
     return true;
 }
 
+// NVN2 takes a stage's code in nvnProgramSetShaders too, not only its control section: Persona 3 Reload (Unreal's NVN2
+// RHI) writes each shader into the same staging memory, sets it and writes the next one over it. Read later (at the
+// first bind, as NVN's code is), every stage was a mix of the last shader written there and the one before (pixel and
+// compute stages that started with the same 0x100 bytes, then another shader's code or data: "unsupported native
+// opcode" at 0x80 with ffffffff, the SPH of another stage as an instruction). The code area (control +0x44 bytes) is
+// copied here, once per content, and the stage points at the copy. The copies stay for the whole run, as the control
+// sections' do (variants point at them); <data>/sin_copia_codigo_nvn2: as before.
+void keep_nvn2_code(nvn::ProgramStage& stage) {
+    if (!stage.code || !nvnshader::is_nvn2_control(stage.control) || NVN_FLAG("sin_copia_codigo_nvn2")) return;
+    uint32_t length = 0;
+    memcpy(&length, static_cast<const uint8_t*>(stage.control) + 0x44, 4);
+    if (!length || length > 0x200000) return;
+    std::vector<uint8_t> code(length);
+    if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) return;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (uint8_t b : code) h = (h ^ b) * 0x100000001b3ULL;
+    static std::mutex m;
+    static std::unordered_multimap<uint64_t, std::unique_ptr<std::vector<uint8_t>>> kept;
+    std::lock_guard lock(m);
+    const std::vector<uint8_t>* copy = nullptr;
+    const auto [first, last] = kept.equal_range(h);
+    for (auto it = first; it != last && !copy; ++it)
+        if (*it->second == code) copy = it->second.get();
+    if (!copy) copy = kept.emplace(h, std::make_unique<std::vector<uint8_t>>(std::move(code)))->second.get();
+    stage.code = reinterpret_cast<uint64_t>(copy->data());
+    stage.code_size = copy->size();
+}
+
 const void* keep_control(const void* control) {
     if (!control || NVN_FLAG("sin_copia_control")) return control;
     using Copy = std::array<uint8_t, kControlBytes>;
@@ -1952,6 +1980,7 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
         p->stages[k].code = stages[k].code;
         p->stages[k].game_control = stages[k].control;
         p->stages[k].control = keep_control(stages[k].control);
+        keep_nvn2_code(p->stages[k]);
     }
     for (int k = 0; k < count; k++) prefetch(p->stages[k].code, p->stages[k].control);  // traducidas antes del primer draw
     // Única en toda la ejecución: un Program nuevo puede reutilizar la memoria de otro ya finalizado, y las

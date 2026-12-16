@@ -66,7 +66,10 @@ tables of `BRX` are); the code area starts with the 0x80-byte SPH in graphics st
 Maxwell's layout. `program.cpp` (`nvn2_to_nvn_layout`) keeps a copy of each control section with those fields also where
 an NVN section has them, so the rest of the runtime reads both alike. Vertex, pixel and compute shaders only for now.
 
-Every Switch 2 shader the game binds is saved once to `<data>/nvn2_shaders/<print>.ctl` and `.code` (the bug report
+NVN2 takes a stage's code in `nvnProgramSetShaders` as well as its control section: the game writes each shader over the
+same staging memory, so `program.cpp` (`keep_nvn2_code`) copies the code area there and the stage points at the copy.
+
+Every Switch 2 shader the game binds is saved once to `<data>/switch2_shaders/<print>.ctl` and `.code` (the bug report
 carries them), and `CTRL=<print>.ctl shadertool <print>.code` translates one away from the phone.
 
 ## Plan

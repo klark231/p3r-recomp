@@ -70,7 +70,7 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
             error = "NVN2: etapa " + std::to_string(control[0x56]) + " sin traducir (solo vertex, pixel y compute)";
             return false;
     }
-    const u32 header = out.compute ? 0 : 0x80;
+    const u32 header = out.compute ? 0 : 0x80;  // the SPH (compute code areas start with the first instruction)
     const u32 length = read_u32(control, 0x38);
     if (length <= header || length > max_size || (length - header) % sizeof(Instruction)) {
         error = "NVN2: longitud de las instrucciones fuera del código (" + std::to_string(length) + ")";

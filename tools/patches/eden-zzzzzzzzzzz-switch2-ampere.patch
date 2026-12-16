@@ -2412,10 +2412,10 @@ index 0000000..7b682de
 +} // namespace Shader::Ampere
 diff --git a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
 new file mode 100644
-index 0000000..2bc87f4
+index 0000000..ce1c11c
 --- /dev/null
 +++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
-@@ -0,0 +1,4020 @@
+@@ -0,0 +1,4037 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Encoding reference: Mesa NAK sm70_encode.rs (MIT), Copyright 2022 Collabora, Ltd.
@@ -4580,14 +4580,22 @@ index 0000000..2bc87f4
 +                     250 + component);
 +            break;
 +        }
-+        case 0xf60: { // Scalar 2D sample with a uniform bindless descriptor handle.
++        case 0xf60: { // Scalar 2D / 3D sample with a uniform bindless descriptor handle.
++            // Dimension (61..63): 1 2D, 2 3D. LOD mode (87..89): 0 implicit, 1 LZ, 2 LB, 3 LL. With no extra operand the
++            // coordinates are Ra (x) and Rb (y); with one (a bias or a level, or 3D's z) they are the pair Ra, Ra + 1 and
++            // the extra operand is Rb (Persona 3 Reload: UE's mip bias read from c3 into Rb, x and y in R24, R25).
 +            const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8);
 +            const u32 handle = uniform_register(insn.Bits(40, 6));
 +            const u32 mask = insn.Bits(72, 4), count = std::popcount(mask), second = insn.Bits(64, 8);
-+            const u32 sample_lod = insn.Bits(87, 3); // explicit zero-LOD form
-+            if ((insn.words[1] & ~0x3fffU) != 0x30000000 || sample_lod > 1 ||
-+                (insn.words[2] & ~(0x04000000U | 0x00800000U | 0xfffU)) != 0x081e0000 || !mask ||
-+                handle == ~0U || a >= reserved_register || b >= reserved_register || dest >= reserved_register ||
++            const u32 sample_lod = insn.Bits(87, 3);
++            const u32 dimension = insn.Bits(61, 3);
++            const bool volume = dimension == 2;
++            const bool extra = volume || sample_lod >= 2;
++            if ((insn.words[1] & ~0x3fffU) != (volume ? 0x50000000U : 0x30000000U) || sample_lod > 3 ||
++                (volume && sample_lod > 1) ||
++                (insn.words[2] & ~(0x04000000U | 0x03800000U | 0xfffU)) != 0x081e0000 || !mask ||
++                handle == ~0U || a + (extra ? 1 : 0) >= reserved_register || b >= reserved_register ||
++                dest >= reserved_register ||
 +                (count > 1 && ((dest & 1) || dest + 1 >= reserved_register)) ||
 +                (count <= 2 ? second != 255 : second >= reserved_register) ||
 +                (count == 4 && ((second & 1) || second + 1 >= reserved_register)))
@@ -4595,9 +4603,18 @@ index 0000000..2bc87f4
 +            const auto copy = [&](u32 target, u32 source) {
 +                emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
 +            };
-+            copy(250, a); copy(251, b);
++            // Maxwell TEX.B: coordinates from Ra, the handle in Rb and then its bias or level in Rb + 1
++            u32 meta = handle;
++            if (volume) {
++                copy(250, a); copy(251, a + 1); copy(252, b);
++            } else if (extra) {
++                copy(250, a); copy(251, a + 1); copy(252, handle); copy(253, b);
++                meta = 252;
++            } else {
++                copy(250, a); copy(251, b);
++            }
 +            emit(0xde80000000000000ULL | predicate | 250 | (u64{250} << 8) |
-+                 (u64{handle} << 20) | (u64{2} << 28) | (u64{mask} << 31) | (u64{sample_lod} << 37) |
++                 (u64{meta} << 20) | (u64{volume ? 4U : 2U} << 28) | (u64{mask} << 31) | (u64{sample_lod} << 37) |
 +                 (u64{7} << 51) | (u64{insn.Bits(90, 1)} << 49));
 +            for (u32 component = 0; component < count; ++component)
 +                copy(component < 2 ? static_cast<u32>(dest) + component : second + component - 2,

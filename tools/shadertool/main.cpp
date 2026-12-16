@@ -2,7 +2,7 @@
 // shadertool: traduce en el Mac un shader NVN volcado por nnsdk/nvn/program.cpp a SPIR-V con el
 // mismo puente que usa la Flip (runtime/recompiler/nvn_shader) y lista sus recursos con su binding.
 // Uso: shadertool <shader.code> [salida.spv]
-//      CTRL=<print>.ctl shadertool <print>.code: a Switch 2 shader from <data>/nvn2_shaders
+//      CTRL=<print>.ctl shadertool <print>.code: a Switch 2 shader from <data>/switch2_shaders
 //      shadertool --opt <entrada.spv> [salida.spv]: un SPIR-V por el optimizador de la Flip (nvnshader::optimize_spirv)
 
 #include <csignal>
@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     if (const char* ctrl_path = getenv("CTRL")) {  // CTRL=<sección de control>: datos de compute como en la Flip
         std::ifstream cf(ctrl_path, std::ios::binary);
         ctrl.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-        // Switch 2 (NVN2): <print>.ctl of <data>/nvn2_shaders (0xd8 bytes): c1 between +0x40 and +0x44, compute's
+        // Switch 2 (NVN2): <print>.ctl of <data>/switch2_shaders (0xd8 bytes): c1 between +0x40 and +0x44, compute's
         // thread group at +0x58 and shared memory at +0x64, as program.cpp's nvn2_to_nvn_layout reads them.
         if (nvnshader::is_nvn2_control(ctrl.size() >= 8 ? ctrl.data() : nullptr) && ctrl.size() >= nvnshader::kNvn2ControlSize) {
             uint32_t begin, end;

@@ -76,7 +76,7 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
     // data) is refused here, so its SPIR-V never reaches the driver.
     u32 sph_word = 0;
     if (max_size >= 4) std::memcpy(&sph_word, code, 4);
-    const bool looks_sph = ((sph_word >> 5) & 0x1f) == 4 && ((sph_word & 0x1f) == 1 || (sph_word & 0x1f) == 2);
+    const bool looks_sph = nvnshader::looks_like_sph(sph_word);
     const u32 sph_kind = out.stage == Shader::Stage::Fragment ? 2u : 1u;
     if (out.compute ? looks_sph : (!looks_sph || (sph_word & 0x1f) != sph_kind)) {
         char text[96];
@@ -87,6 +87,15 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
     const u32 length = read_u32(control, 0x38);
     if (length <= header || length > max_size || (length - header) % sizeof(Instruction)) {
         error = "NVN2: longitud de las instrucciones fuera del código (" + std::to_string(length) + ")";
+        return false;
+    }
+    // And it has to end where the control section says (nvn2_code_matches): another shader of the same kind (the
+    // game's staging memory reused, see keep_nvn2_code) doesn't.
+    if (!nvnshader::nvn2_code_matches(code, max_size, control)) {
+        char text[112];
+        std::snprintf(text, sizeof text, "NVN2: el código no termina donde dice su control (%u bytes; empieza por %08x)",
+                      length, sph_word);
+        error = text;
         return false;
     }
     const u32 count = (length - header) / sizeof(Instruction);

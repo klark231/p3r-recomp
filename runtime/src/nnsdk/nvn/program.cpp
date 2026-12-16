@@ -1070,9 +1070,10 @@ void warmup_loop(std::string dir) {
 
 // Builds before 0.10 read Switch 2 code after the game had written the next shader over it (keep_nvn2_code): what they
 // recorded is another shader's code under a print. Thrown away once: the shader pack (the warm-up would translate it
-// and the driver build it), its done list and the switch2_shaders dumps. <data>/switch2_code.v2 marks it done.
+// and the driver build it), its done list and the switch2_shaders dumps. <data>/switch2_code.v3 marks it done (v3:
+// again for 0.14, which gave some compute stages the next shader's code; see keep_nvn2_code).
 void drop_stale_switch2_records(const std::string& dir) {
-    const std::string mark = dir + "/switch2_code.v2";
+    const std::string mark = dir + "/switch2_code.v3";
     if (access(mark.c_str(), F_OK) == 0) return;
     unlink((dir + kPackName).c_str());
     unlink((dir + "/spirv_warm.done").c_str());
@@ -1229,24 +1230,15 @@ bool nvn2_to_nvn_layout(const void* control, std::array<uint8_t, kControlBytes>&
 // <data>/sin_copia_codigo_nvn2: the game's memory, as NVN's code.
 //
 // Not always (0.13 dumps, 17 of 303): the staging held another shader at SetShaders (a pixel shader's code under a vertex
-// control, zeros). nvn2_code_fits checks what is there against the control (the program header's type for the stage,
-// compute without one, not all zeros); a stage that does not fit is left pending and copied when the game flushes that
-// memory (nvn2_code_flushed) or when the next program is set, if by then it fits. Logged either way.
+// control, zeros). nvn2_code_fits checks what is there against the control (nvn2_code_matches: the program header's
+// kind for the stage, compute without one, and the end of the program where the control says); a stage that does not
+// fit is left pending and copied when the game flushes that memory (nvn2_code_flushed) or after the next program is
+// set, if by then its code is there: code that fits and that no other stage was given already (the next shader's,
+// written over the same memory, is someone else's). Logged either way. 0.14 took a compute shader whose first
+// instruction looks like a program header's type and version (00067882) for another stage's code and copied the next
+// shader in its place.
 static bool nvn2_code_fits(const uint8_t* code, size_t size, const void* control) {
-    if (size < 0x100) return false;
-    const uint8_t stage = static_cast<const uint8_t*>(control)[0x56];
-    uint32_t sph = 0;
-    memcpy(&sph, code, 4);
-    const bool has_sph = ((sph >> 5) & 0x1f) == 4 && ((sph & 0x1f) == 1 || (sph & 0x1f) == 2);
-    if (stage == 5) {
-        if (has_sph) return false;
-    } else if (stage <= 1) {
-        if (!has_sph || (sph & 0x1f) != stage + 1u) return false;
-    }
-    const size_t first = stage == 5 ? 0 : 0x80;
-    for (size_t i = first; i < first + 0x80 && i < size; i++)
-        if (code[i]) return true;
-    return false;  // no instructions: nothing written there yet
+    return nvnshader::nvn2_code_matches(code, size, static_cast<const uint8_t*>(control));
 }
 
 namespace {
@@ -1260,7 +1252,8 @@ struct PendingNvn2Code {
 std::mutex g_nvn2_pending_mutex;
 std::vector<PendingNvn2Code> g_nvn2_pending;
 
-const std::vector<uint8_t>* keep_nvn2_bytes(std::vector<uint8_t>&& code) {
+// The kept copies of Switch 2 code, one per content. With insert false, only whether that content is kept already.
+const std::vector<uint8_t>* nvn2_kept_bytes(std::vector<uint8_t>&& code, bool insert) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (uint8_t b : code) h = (h ^ b) * 0x100000001b3ULL;
     static std::mutex m;
@@ -1269,8 +1262,10 @@ const std::vector<uint8_t>* keep_nvn2_bytes(std::vector<uint8_t>&& code) {
     const auto [first, last] = kept.equal_range(h);
     for (auto it = first; it != last; ++it)
         if (*it->second == code) return it->second.get();
+    if (!insert) return nullptr;
     return kept.emplace(h, std::make_unique<std::vector<uint8_t>>(std::move(code)))->second.get();
 }
+const std::vector<uint8_t>* keep_nvn2_bytes(std::vector<uint8_t>&& code) { return nvn2_kept_bytes(std::move(code), true); }
 
 uint32_t nvn2_code_length(const nvn::ProgramStage& stage) {
     uint32_t length = 0;
@@ -1293,7 +1288,8 @@ void retry_pending_nvn2_code(uint64_t address, uint64_t size, const char* when) 
         nvn::ProgramStage& stage = p->stages[it->index];
         std::vector<uint8_t> code(it->length);
         if (safe_copy(code.data(), reinterpret_cast<const void*>(it->address), it->length) != it->length ||
-            !nvn2_code_fits(code.data(), code.size(), stage.control)) {
+            !nvn2_code_fits(code.data(), code.size(), stage.control) ||
+            nvn2_kept_bytes(std::vector<uint8_t>(code), false)) {  // fits, but another stage's (or not there yet)
             ++it;
             continue;
         }
@@ -2099,10 +2095,6 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
     // Del código solo se apunta la dirección: el juego puede terminar de escribirlo después (NVN lo lee
     // al dibujar), así que la etapa es del executor la primera vez que se enlaza; la precarga la deja traducida antes.
     // La sección de control se copia ya (keep_control): es ahora cuando NVN la lee, y después puede no estar.
-    {  // NVN2: stages left pending by an earlier call may find their code before this one copies its own
-        std::lock_guard lock(g_nvn2_pending_mutex);
-        if (!g_nvn2_pending.empty()) retry_pending_nvn2_code(0, 0, "en el siguiente nvnProgramSetShaders");
-    }
     std::vector<size_t> pending;
     for (int k = 0; k < count; k++) {
         p->stages[k].code = stages[k].code;
@@ -2117,8 +2109,12 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
     // cachés del ejecutor (pipelines, layouts, sets) van por (ProgramStage*, generación).
     static std::atomic<uint64_t> serial{0};
     p->generation = ++serial;
-    if (!pending.empty()) {
+    {
+        // NVN2: stages left pending by an earlier call, after this one kept its own code (what is in the staging memory
+        // now is this call's, and is refused for them as someone else's).
         std::lock_guard lock(g_nvn2_pending_mutex);
+        if (!g_nvn2_pending.empty()) retry_pending_nvn2_code(0, 0, "tras el siguiente nvnProgramSetShaders");
+        if (pending.empty()) return 1;
         if (g_nvn2_pending.size() > 256) g_nvn2_pending.erase(g_nvn2_pending.begin(), g_nvn2_pending.begin() + 128);
         for (size_t k : pending)
             g_nvn2_pending.push_back({program, p->generation, k, p->stages[k].code, nvn2_code_length(p->stages[k])});

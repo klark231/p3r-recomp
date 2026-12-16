@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -249,6 +250,41 @@ struct Options {
 // 6 task, 7 mesh), the compute thread group at +0x58 (three u32) and shared memory at +0x64.
 constexpr uint32_t kNvn2ControlVersion = 0xc9;
 constexpr uint32_t kNvn2ControlSize = 0xd8;
+// The first word of a program header (SPH): type 1 (VTG) or 2 (pixel), version 4, and the shader type that goes with it
+// (bits 10..13: 1..4 vertex, tessellation and geometry; 5 pixel). The type and version alone also match some first
+// instructions of compute code (P3R: 00067882, a UMOV, whose shader type would be 14).
+inline bool looks_like_sph(uint32_t word) {
+    const uint32_t type = word & 0x1f, version = (word >> 5) & 0x1f, kind = (word >> 10) & 0xf;
+    return version == 4 && ((type == 1 && kind >= 1 && kind <= 4) || (type == 2 && kind == 5));
+}
+// Whether a code area is the one an NVN2 control section describes: a graphics stage starts with the SPH of its kind
+// (vertex 1, pixel 2), compute without one, and the program ends where the control section says (+0x38, the length
+// with the SPH): the last instruction before that which isn't a NOP is the closing BRA to itself. True for every
+// shader of P3R's dumps whose code was its own (316) and false for every one that wasn't (another shader's code,
+// zeros). Stages other than vertex, pixel and compute are only checked for not being empty.
+inline bool nvn2_code_matches(const uint8_t* code, size_t size, const uint8_t* control) {
+    const uint8_t stage = control[0x56];
+    uint32_t length = 0, first = 0;
+    std::memcpy(&length, control + 0x38, 4);
+    if (size < 16) return false;
+    std::memcpy(&first, code, 4);
+    const uint32_t header = stage == 5 ? 0 : 0x80;
+    if (stage == 5 ? looks_like_sph(first) : stage <= 1 && (!looks_like_sph(first) || (first & 0x1f) != stage + 1u))
+        return false;
+    if (stage > 1 && stage != 5) return length <= size && length > header;
+    if (length > size || length <= header || (length - header) % 16) return false;
+    for (uint32_t at = length - 16; at >= header; at -= 16) {
+        uint32_t w[4];
+        std::memcpy(w, code + at, 16);
+        const uint32_t opcode = w[0] & 0xfff;
+        if (opcode == 0x918) {  // NOP
+            if (at == header) return false;
+            continue;
+        }
+        return opcode == 0x947 && w[1] == 0xfffffff0u;
+    }
+    return false;
+}
 // NVN2 compute: address and size of uniform buffer i (from 5 on; 0..4 are the banks c3..c7) at c0[this + 16·i].
 constexpr uint32_t kNvn2ComputeUniformTable = 0x10;
 bool is_nvn2_control(const void* control);

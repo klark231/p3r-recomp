@@ -1200,15 +1200,49 @@ bool nvn2_to_nvn_layout(const void* control, std::array<uint8_t, kControlBytes>&
     return true;
 }
 
-// NVN2 takes a stage's code in nvnProgramSetShaders too, not only its control section: Persona 3 Reload (Unreal's NVN2
-// RHI) writes each shader into the same staging memory, sets it and writes the next one over it. Read later (at the
-// first bind, as NVN's code is), every stage was a mix of the last shader written there and the one before (pixel and
-// compute stages that started with the same 0x100 bytes, then another shader's code or data: "unsupported native
-// opcode" at 0x80 with ffffffff, the SPH of another stage as an instruction). The code area (control +0x44 bytes) is
-// copied here, once per content, and the stage points at the copy. The copies stay for the whole run, as the control
-// sections' do (variants point at them); <data>/sin_copia_codigo_nvn2: as before.
+// NVN2 stages: the code is copied when the executor first uses the stage (ensure_translated), not when the game sets it
+// (nvnProgramSetShaders) or records a bind (snapshot_program) as for NVN. Persona 3 Reload (Unreal's NVN2 RHI) fills
+// a shader's code area only after both, by the time the GPU runs the commands: read at SetShaders (0.8) or at the
+// recorded bind (0.7), 25 different pixel and compute stages started with the same 0x100 bytes (what was there before:
+// another shader's SPH and first instructions) and went on with that shader's data ("unsupported native opcode" at 0x80
+// with ffffffff, an SPH read as the first instruction of a compute shader). The executor runs the game's commands in
+// order (a CopyBuffer into the code is a memmove when it runs), so at the first use the code is the one the GPU would
+// read. Copied then (the code area, control +0x44 bytes, once per content), so variants made later read the same.
+// <data>/sin_copia_codigo_nvn2: translated from the game's memory each time, as NVN's code without a snapshot.
+// DEPURACIÓN (Switch 2): where a stage's code is and what its first 0x100 bytes hash to, at SetShaders and at the first
+// use, for the first 96 stages of each: whether different shaders really share an address, and whether the code
+// changes between the two.
+void log_nvn2_code(const char* when, uint64_t code, const void* control) {
+    static std::atomic<int> logged[2];
+    const bool use = when[0] == 'u';
+    if (!nvnshader::is_nvn2_control(control) || !nvn::first_times(logged[use], 96)) return;
+    uint8_t head[0x100] = {};
+    const size_t n = safe_copy(head, reinterpret_cast<const void*>(code), sizeof head);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t k = 0; k < n; k++) h = (h ^ head[k]) * 0x100000001b3ULL;
+    uint64_t pool_base = 0, pool_size = 0;
+    nvn::g_memory_pools.find_if([&](const void*, const nvn::MemoryPool& p) {
+        auto start = reinterpret_cast<uint64_t>(p.storage);
+        if (code < start || code >= start + p.size) return false;
+        pool_base = start, pool_size = p.size;
+        return true;
+    });
+    const auto* c = static_cast<const uint8_t*>(control);
+    uint32_t length = 0, area = 0;
+    memcpy(&length, c + 0x38, 4);
+    memcpy(&area, c + 0x44, 4);
+    NVN_LOG("NVN2 code (%s): %#llx (pool %#llx +%#llx of %llu KB), stage %u, %#x/%#x bytes, first 0x100 bytes %016llx "
+            "(%02x%02x%02x%02x %02x%02x%02x%02x at 0x80)\n",
+            when, static_cast<unsigned long long>(code), static_cast<unsigned long long>(pool_base),
+            static_cast<unsigned long long>(pool_base ? code - pool_base : 0), static_cast<unsigned long long>(pool_size >> 10),
+            c[0x56], length, area, static_cast<unsigned long long>(h), head[0x83], head[0x82], head[0x81], head[0x80],
+            head[0x87], head[0x86], head[0x85], head[0x84]);
+}
+
 void keep_nvn2_code(nvn::ProgramStage& stage) {
-    if (!stage.code || !nvnshader::is_nvn2_control(stage.control) || NVN_FLAG("sin_copia_codigo_nvn2")) return;
+    if (!stage.code || stage.code_size || !nvnshader::is_nvn2_control(stage.control) ||
+        NVN_FLAG("sin_copia_codigo_nvn2"))
+        return;
     uint32_t length = 0;
     memcpy(&length, static_cast<const uint8_t*>(stage.control) + 0x44, 4);
     if (!length || length > 0x200000) return;
@@ -1293,6 +1327,7 @@ void nvn::snapshot_program(Program& program) {
     std::lock_guard lock(m);
     for (ProgramStage& s : program.stages) {
         if (s.code_size || s.tried || !s.code || !s.control) continue;
+        if (nvnshader::is_nvn2_control(s.control)) continue;  // copied at its first use instead (keep_nvn2_code)
         note_stale_control(s);
         Snapshot snap;
         if (!take_snapshot(s.code, s.control, snap)) continue;
@@ -1398,6 +1433,8 @@ bool deferrable(uint64_t print) { return deferrable_prints().count(print) != 0; 
 // pintan cada frame, y no enlaza ninguna etapa del programa mientras falte alguna (sus draws no se dibujan).
 bool nvn::ensure_translated(ProgramStage& stage, bool defer_graphics) {
     if (!stage.tried) {
+        log_nvn2_code("use", stage.code, stage.control);
+        keep_nvn2_code(stage);  // NVN2: the code as it is now, when the GPU would read it
         set_stage_constants(stage);
         defer_graphics = defer_graphics && !NVN_FLAG("sin_aplazar_graficos");
         const bool defer = (defer_graphics || !deferrable_prints().empty()) && !NVN_FLAG("sin_aplazar");
@@ -1980,7 +2017,7 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
         p->stages[k].code = stages[k].code;
         p->stages[k].game_control = stages[k].control;
         p->stages[k].control = keep_control(stages[k].control);
-        keep_nvn2_code(p->stages[k]);
+        log_nvn2_code("set", stages[k].code, p->stages[k].control);
     }
     for (int k = 0; k < count; k++) prefetch(p->stages[k].code, p->stages[k].control);  // traducidas antes del primer draw
     // Única en toda la ejecución: un Program nuevo puede reutilizar la memoria de otro ya finalizado, y las

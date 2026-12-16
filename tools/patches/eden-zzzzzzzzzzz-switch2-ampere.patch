@@ -2412,10 +2412,10 @@ index 0000000..7b682de
 +} // namespace Shader::Ampere
 diff --git a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
 new file mode 100644
-index 0000000..ce1c11c
+index 0000000..887714c
 --- /dev/null
 +++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
-@@ -0,0 +1,4037 @@
+@@ -0,0 +1,3989 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Encoding reference: Mesa NAK sm70_encode.rs (MIT), Copyright 2022 Collabora, Ltd.
@@ -3910,6 +3910,34 @@ index 0000000..ce1c11c
 +                (u64{mask} << 20) | (u64{dimension} << 33) | (u64{offset} << 36) | (u64{1} << 51));
 +            break;
 +        }
++        case 0x99c: { // SUST.P with the image handle in Rc (64..71), else 0xb9b's fields: Maxwell's SUST with a bindless register.
++            const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8), handle = insn.Bits(64, 8);
++            const u32 dimension = insn.Bits(61, 3);
++            const bool strong = (insn.words[2] & ~0xfffU) == 0x0010a000;
++            const u32 store_mask = insn.Bits(72, 4);
++            if ((!strong && (insn.words[2] & ~0xfffU) != 0x00100000) || !store_mask || dimension > 5 ||
++                insn.Bits(59, 2) || data + std::popcount(store_mask) > reserved_register ||
++                coordinate + 3 > reserved_register || handle >= reserved_register)
++                return fail(index, "native bindless formatted surface store mode");
++            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8));
++            emit(0xeb20000000000000ULL | predicate | data | (u64{coordinate} << 8) |
++                 (u64{store_mask} << 20) | (u64{dimension} << 33) | (u64{handle} << 39));
++            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8));
++            break;
++        }
++        case 0x394: { // SUATOM with the image handle in Rc: Maxwell's SUATOM.D with a bindless register (operation 87..90 and
++                      // size 73..75 in the order of Maxwell's, as Ryujinx's ASuatom reads them).
++            const u32 coordinate = insn.Bits(24, 8), operand = insn.Bits(32, 8), handle = insn.Bits(64, 8);
++            const u32 dimension = insn.Bits(61, 3), size = insn.Bits(73, 3), operation = insn.Bits(87, 4);
++            if (insn.Bits(81, 3) != 7 || dimension > 5 || size > 1 || operation > 8 || insn.Bits(59, 2) ||
++                (dest != 255 && dest >= reserved_register) || coordinate + 3 > reserved_register ||
++                operand >= reserved_register || handle >= reserved_register)
++                return fail(index, "native bindless surface atomic mode");
++            emit(0xea00000000000000ULL | predicate | dest | (u64{coordinate} << 8) | (u64{operand} << 20) |
++                 (u64{operation} << 29) | (u64{dimension} << 33) | (u64{handle} << 39) | (u64{size} << 51) |
++                 (u64{1} << 54));
++            break;
++        }
 +        case 0xb9b: { // SUST.P.2D/array/3D.IGN, all four channels or R alone.
 +            const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
 +            const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
@@ -4540,170 +4568,94 @@ index 0000000..ce1c11c
 +            if (scoreboard == 0x8000) emit(0xef98000000000000ULL | predicate);
 +            break;
 +        }
-+        case 0x361: { // Scalar bindless cube sample: XY, then Z and descriptor handle.
-+            const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8);
-+            if ((insn.words[1] & ~0xffU) == 0x38000000) {
-+                const bool offset = insn.Bits(76, 1);
-+                if ((insn.words[2] & ~(0x04000000U | 0x1000U)) != 0x001e01ff ||
-+                    (a & 1) || a > 248 || b > (offset ? 252U : 253U) || dest > 247)
-+                    return fail(index, "native bindless 2D sample mode");
-+                emit(0xde80000000000000ULL | predicate | dest | (u64{a} << 8) |
-+                     (u64{b} << 20) | (u64{2} << 28) | (u64{1} << 31) |
-+                     (u64{offset} << 36) | (u64{7} << 51) | (u64{insn.Bits(90, 1)} << 49));
-+                break;
-+            }
-+            const bool scalar = insn.Bits(60, 1);
-+            const u32 mask = insn.Bits(72, 4), lod = insn.Bits(87, 3);
-+            const u32 second = insn.Bits(64, 8), count = std::popcount(mask);
-+            const u32 limit = reserved_register;
-+            if ((insn.words[1] & ~0xffU) != (scalar ? 0x78000000U : 0x68000000U) ||
-+                (insn.words[2] & ~(0x07800fffU)) != 0x001e0000 ||
-+                (mask != 1 && mask != 3 && mask != 7 && mask != 15) ||
-+                (lod != 0 && lod != 1 && lod != 3) || (scalar && lod == 3) ||
-+                a + (scalar ? 1 : 2) >= limit || b + (scalar || lod == 3 ? 1 : 0) >= limit ||
-+                (scalar && (a & 1)) || dest >= limit ||
-+                (count > 1 && ((dest & 1) || dest + 1 >= limit)) ||
-+                (count <= 2 ? second != 255 : second >= limit) ||
-+                (count == 4 && ((second & 1) || second + 1 >= limit)))
-+                return fail(index, "native bindless cube sample mode");
-+            const auto copy = [&](u32 target, u32 source) {
-+                emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
-+            };
-+            copy(252, a); copy(253, a + 1); copy(254, scalar ? b : a + 2);
-+            copy(250, scalar ? b + 1 : b);
-+            if (lod == 3) copy(251, b + 1);
-+            emit(0xde80000000000000ULL | predicate | 250 | (u64{252} << 8) |
-+                 (u64{250} << 20) | (u64{6} << 28) | (u64{mask} << 31) | (u64{lod} << 37) |
-+                 (u64{7} << 51) | (u64{insn.Bits(90, 1)} << 49));
-+            for (u32 component = 0; component < count; ++component)
-+                copy(component < 2 ? static_cast<u32>(dest) + component : second + component - 2,
-+                     250 + component);
-+            break;
-+        }
-+        case 0xf60: { // Scalar 2D / 3D sample with a uniform bindless descriptor handle.
-+            // Dimension (61..63): 1 2D, 2 3D. LOD mode (87..89): 0 implicit, 1 LZ, 2 LB, 3 LL. With no extra operand the
-+            // coordinates are Ra (x) and Rb (y); with one (a bias or a level, or 3D's z) they are the pair Ra, Ra + 1 and
-+            // the extra operand is Rb (Persona 3 Reload: UE's mip bias read from c3 into Rb, x and y in R24, R25).
-+            const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8);
-+            const u32 handle = uniform_register(insn.Bits(40, 6));
-+            const u32 mask = insn.Bits(72, 4), count = std::popcount(mask), second = insn.Bits(64, 8);
-+            const u32 sample_lod = insn.Bits(87, 3);
-+            const u32 dimension = insn.Bits(61, 3);
-+            const bool volume = dimension == 2;
-+            const bool extra = volume || sample_lod >= 2;
-+            if ((insn.words[1] & ~0x3fffU) != (volume ? 0x50000000U : 0x30000000U) || sample_lod > 3 ||
-+                (volume && sample_lod > 1) ||
-+                (insn.words[2] & ~(0x04000000U | 0x03800000U | 0xfffU)) != 0x081e0000 || !mask ||
-+                handle == ~0U || a + (extra ? 1 : 0) >= reserved_register || b >= reserved_register ||
-+                dest >= reserved_register ||
-+                (count > 1 && ((dest & 1) || dest + 1 >= reserved_register)) ||
-+                (count <= 2 ? second != 255 : second >= reserved_register) ||
-+                (count == 4 && ((second & 1) || second + 1 >= reserved_register)))
-+                return fail(index, "native uniform-handle texture sample mode");
-+            const auto copy = [&](u32 target, u32 source) {
-+                emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
-+            };
-+            // Maxwell TEX.B: coordinates from Ra, the handle in Rb and then its bias or level in Rb + 1
-+            u32 meta = handle;
-+            if (volume) {
-+                copy(250, a); copy(251, a + 1); copy(252, b);
-+            } else if (extra) {
-+                copy(250, a); copy(251, a + 1); copy(252, handle); copy(253, b);
-+                meta = 252;
-+            } else {
-+                copy(250, a); copy(251, b);
-+            }
-+            emit(0xde80000000000000ULL | predicate | 250 | (u64{250} << 8) |
-+                 (u64{meta} << 20) | (u64{volume ? 4U : 2U} << 28) | (u64{mask} << 31) | (u64{sample_lod} << 37) |
-+                 (u64{7} << 51) | (u64{insn.Bits(90, 1)} << 49));
-+            for (u32 component = 0; component < count; ++component)
-+                copy(component < 2 ? static_cast<u32>(dest) + component : second + component - 2,
-+                     250 + component);
-+            break;
-+        }
-+        case 0xf63: { // TLD4.SCR with a packed texture handle in a uniform register.
-+            const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
-+            const u32 uniform_handle = insn.Bits(40, 6), second_dest = insn.Bits(64, 8);
++        case 0x361: case 0x364: case 0x367: case 0xf60: case 0xf63: case 0xf66: {
++            // TEX, TLD4 and TLD through a handle in a register: in the second source block (0x36x, bit 59) or in a uniform
++            // register at 40..45 (0xf6x). Lowered as Maxwell's TEX.B, TLD4.B and TLD.B, whose operands come in the same
++            // order (NAK's SM70 lowering; Ryujinx.Graphics.Shader's InstEmitAmpereMem.cs ATex, GPL-3.0-or-later): a first
++            // block of the array index and the coordinates, a second of the handle, then the bias or level, the offsets,
++            // and the depth reference (TEX, TLD4) or the sample (TLD). .SCR (60) spreads the whole sequence over Ra and Rb
++            // (up to 4: 2 + 2, 3 as 2 + 1, 2 as 1 + 1). Both blocks are copied to the scratch registers 250.., the
++            // results come back there and go to Ampere's layout: the first two to Rd, the others to Rc (or on from Rd).
++            const u32 kind = (opcode & 0xf) == 0x1 || (opcode & 0xf) == 0x0 ? 0 : (opcode & 0xf) == 0x4 || (opcode & 0xf) == 0x3 ? 1 : 2;  // TEX, TLD4, TLD
++            const bool uniform_handle = opcode >= 0xf60;
++            constexpr std::array<s32, 8> maxwell_dims{0, 2, 4, 6, 1, 3, -1, 7};  // Ampere 1D, 2D, 3D, cube, 1D[], 2D[], -, cube[]
++            const s32 dimension = maxwell_dims[insn.Bits(61, 3)];
++            const bool array = dimension == 1 || dimension == 3 || dimension == 7;
++            const u32 coords = (dimension == 0 || dimension == 1 ? 1U : dimension == 2 || dimension == 3 ? 2U : 3U) + (array ? 1U : 0U);
 +            const u32 mask = insn.Bits(72, 4), count = std::popcount(mask);
-+            const bool split = second_dest != 255;
-+            if (!insn.Bits(91, 1) || insn.Bits(46, 14) != 0 || !insn.Bits(60, 1) ||
-+                insn.Bits(61, 3) != 1 || mask == 0 || insn.Bits(76, 5) != 0 || insn.Bits(81, 3) != 7 ||
-+                insn.Bits(84, 3) != 1 || insn.Bits(89, 2) != 0 || insn.Bits(87, 2) > 3 ||
-+                (split ? count < 3 : count > 2) || dest + 1 >= reserved_register ||
-+                (count > 1 && (dest & 1)) ||
-+                (split && ((count == 4 && (second_dest & 1)) || second_dest + 1 >= reserved_register)) ||
-+                source_a >= reserved_register || source_b >= reserved_register ||
-+                (uniform_handle & 1) || uniform_handle >= 15) {
-+                return fail(index, "native uniform gather mode");
-+            }
-+            const u32 handle = uniform_register(uniform_handle);
-+            u32 coordinates = source_a;
-+            if (source_b != source_a + 1) {
-+                emit(0x5c98000000000000ULL | predicate | 250 | (u64{source_a} << 20) | (u64{15} << 39));
-+                emit(0x5c98000000000000ULL | predicate | 251 | (u64{source_b} << 20) | (u64{15} << 39));
-+                coordinates = 250;
-+            }
-+            // TLD4 (b): handle in the meta register, component in bits 38-39.
-+            emit(0xdec0000000000000ULL | predicate | 250 | (u64{coordinates} << 8) |
-+                 (u64{handle} << 20) | (u64{2} << 28) | (u64{mask} << 31) |
-+                 (u64{insn.Bits(87, 2)} << 38) | (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51));
-+            for (u32 component = 0; component < count; ++component)
-+                emit(0x5c98000000000000ULL | predicate |
-+                     (component < 2 ? static_cast<u32>(dest) + component : second_dest + component - 2) |
-+                     (u64{250 + component} << 20) | (u64{15} << 39));
-+            break;
-+        }
-+        case 0xf66: { // TLD.SCR.LZ with a packed texture handle in a uniform-register pair.
-+            const u32 source_a = insn.Bits(24, 8);
-+            const u32 source_b = insn.Bits(32, 8);
-+            const u32 uniform_handle = insn.Bits(40, 6);
 +            const u32 second_dest = insn.Bits(64, 8);
-+            const u32 fetch_mask = insn.Bits(72, 4);
-+            const bool split_fetch = second_dest != 255;
-+            const bool compact_fetch = !(fetch_mask == 7 && source_b == source_a + 1 && (dest & 1) == 0 &&
-+                                         dest + 1 < reserved_register && second_dest < reserved_register &&
-+                                         source_a + 1 < reserved_register);
-+            if (!insn.Bits(91, 1) || insn.Bits(46, 14) != 0 ||
-+                !insn.Bits(60, 1) || insn.Bits(61, 3) != 1 || insn.Bits(76, 5) != 0 ||
-+                insn.Bits(81, 3) != 7 || insn.Bits(84, 3) != 1 ||
-+                insn.Bits(87, 3) != 1 || insn.Bits(90, 1) != 0 ||
-+                (uniform_handle & 1) || uniform_handle >= 15) {
-+                return fail(index, "native uniform texel fetch mode");
++            const u32 a = insn.Bits(24, 8), b = insn.Bits(32, 8);
++            if (dimension < 0 || !mask || insn.Bits(79, 1) || insn.Bits(81, 3) != 7)
++                return fail(index, "native texture form (dimension, F16 results or residency)");
++            u32 lod = 0, offset = 0, extra = 0, component = 0;
++            bool compare = false, multisample = false;
++            if (kind == 0) {
++                lod = insn.Bits(87, 3);
++                offset = insn.Bits(76, 1);
++                compare = insn.Bits(78, 1);
++                if (lod > 3) return fail(index, "native texture sample LOD mode");
++                extra = (lod >= 2 ? 1U : 0U) + offset + (compare ? 1U : 0U);
++            } else if (kind == 2) {
++                lod = insn.Bits(87, 3);
++                offset = insn.Bits(76, 1);
++                multisample = insn.Bits(78, 1);
++                if (lod != 1 && lod != 3) return fail(index, "native texel fetch LOD mode");
++                extra = (lod == 3 ? 1U : 0U) + offset + (multisample ? 1U : 0U);
++            } else {
++                offset = insn.Bits(76, 2);
++                compare = insn.Bits(78, 1);
++                component = insn.Bits(87, 2);
++                if (offset == 3) return fail(index, "native gather offset mode");
++                extra = (offset == 2 ? 2U : offset) + (compare ? 1U : 0U);
 +            }
-+            const u32 handle = uniform_register(uniform_handle);
-+            if (compact_fetch) {
-+                // Scalar coordinates in independent registers, results packed from a scratch base.
-+                if (!(split_fetch ? (fetch_mask == 7 || fetch_mask == 15) : (fetch_mask == 1 || fetch_mask == 3)) ||
-+                    dest == 255 || dest + 1 >= reserved_register || (split_fetch && second_dest + 1 >= reserved_register) ||
-+                    source_a >= reserved_register || source_b >= reserved_register)
-+                    return fail(index, "native uniform texel fetch mode");
-+                const auto move = [&](u32 target, u32 source) {
-+                    emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
-+                };
-+                move(250, source_a);
-+                move(251, source_b);
-+                emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) |
-+                     (u64{handle} << 20) | (u64{2} << 28) | (u64{fetch_mask} << 31) | (u64{7} << 51));
-+                move(static_cast<u32>(dest), 250);
-+                if (fetch_mask != 1) move(static_cast<u32>(dest) + 1, 251);
-+                if (split_fetch) {
-+                    move(second_dest, 252);
-+                    if (fetch_mask == 15) move(second_dest + 1, 253);
++            const u32 first_count = coords, second_count = extra + (uniform_handle ? 0U : 1U);
++            std::array<u32, 8> sequence{};
++            u32 taken = 0;
++            const auto take = [&](u32 reg, u32 n) {
++                for (u32 k = 0; k < n; ++k) sequence[taken++] = reg == 255 ? 255U : reg + k;
++            };
++            if (insn.Bits(60, 1)) {
++                const u32 total = first_count + second_count;
++                if (total > 4) return fail(index, "native scalar texture with more than four sources");
++                const u32 from_a = std::min(total >= 3 ? 2U : 1U, total);
++                take(a, from_a);
++                take(b, total - from_a);
++            } else {
++                take(a, first_count);
++                take(b, second_count);
++            }
++            for (u32 k = 0; k < taken; ++k)
++                if (sequence[k] != 255 && sequence[k] >= reserved_register)
++                    return fail(index, "native texture source register");
++            const u32 handle = uniform_handle ? uniform_register(insn.Bits(40, 6)) : sequence[first_count];
++            const u32 meta_count = 1 + extra;
++            if (handle == ~0U || first_count + meta_count > 5)
++                return fail(index, "native texture operand count");
++            if (count && dest != 255) {
++                for (u32 k = 0; k < count; ++k) {
++                    const u32 target = second_dest != 255 && k >= 2 ? second_dest + k - 2 : static_cast<u32>(dest) + k;
++                    if (target >= reserved_register) return fail(index, "native texture destination register");
 +                }
-+                break;
 +            }
-+            if ((dest & 1) || dest + 1 >= reserved_register || second_dest >= reserved_register ||
-+                source_a + 1 >= reserved_register)
-+                return fail(index, "native uniform texel fetch mode");
-+            emit(0xdd00000000000000ULL | predicate | 250 | (u64{source_a} << 8) |
-+                 (u64{handle} << 20) | (u64{2} << 28) | (u64{7} << 31) |
-+                 (u64{7} << 51));
-+            emit(0x5c98000000000000ULL | predicate | static_cast<u32>(dest) | (u64{250} << 20) |
-+                 (u64{15} << 39));
-+            emit(0x5c98000000000000ULL | predicate | (static_cast<u32>(dest) + 1) | (u64{251} << 20) |
-+                 (u64{15} << 39));
-+            emit(0x5c98000000000000ULL | predicate | second_dest | (u64{252} << 20) |
-+                 (u64{15} << 39));
++            const auto copy = [&](u32 target, u32 source) {
++                emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
++            };
++            for (u32 k = 0; k < first_count; ++k) copy(250 + k, sequence[k]);
++            const u32 meta = 250 + first_count;
++            copy(meta, handle);
++            for (u32 k = 0; k < extra; ++k) copy(meta + 1 + k, sequence[first_count + (uniform_handle ? 0U : 1U) + k]);
++            const u64 common = predicate | 250 | (u64{250} << 8) | (u64{meta} << 20) | (u64(dimension) << 28) |
++                               (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51);
++            if (kind == 0) {
++                emit(0xde80000000000000ULL | common | (u64{offset} << 36) | (u64{lod} << 37) | (u64{compare} << 50));
++            } else if (kind == 2) {
++                emit(0xdd00000000000000ULL | common | (u64{offset} << 35) | (u64{multisample} << 50) | (u64{lod == 3} << 55));
++            } else {
++                emit(0xdec0000000000000ULL | common | (u64{offset} << 36) | (u64{component} << 38) | (u64{compare} << 50));
++            }
++            if (dest != 255)
++                for (u32 k = 0; k < count; ++k)
++                    copy(second_dest != 255 && k >= 2 ? second_dest + k - 2 : static_cast<u32>(dest) + k, 250 + k);
 +            break;
 +        }
 +        case 0xb60: { // TEX, scalar 2D implicit-LOD sample

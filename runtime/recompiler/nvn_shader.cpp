@@ -71,6 +71,19 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
             return false;
     }
     const u32 header = out.compute ? 0 : 0x80;  // the SPH (compute code areas start with the first instruction)
+    // The code has to be the control section's: a graphics stage's SPH says VTG (1) or pixel (2) and version 4, and no
+    // compute code starts with one. Code that isn't (read before the game had written it there: another shader, or its
+    // data) is refused here, so its SPIR-V never reaches the driver.
+    u32 sph_word = 0;
+    if (max_size >= 4) std::memcpy(&sph_word, code, 4);
+    const bool looks_sph = ((sph_word >> 5) & 0x1f) == 4 && ((sph_word & 0x1f) == 1 || (sph_word & 0x1f) == 2);
+    const u32 sph_kind = out.stage == Shader::Stage::Fragment ? 2u : 1u;
+    if (out.compute ? looks_sph : (!looks_sph || (sph_word & 0x1f) != sph_kind)) {
+        char text[96];
+        std::snprintf(text, sizeof text, "NVN2: el código no es de esta etapa (empieza por %08x)", sph_word);
+        error = text;
+        return false;
+    }
     const u32 length = read_u32(control, 0x38);
     if (length <= header || length > max_size || (length - header) % sizeof(Instruction)) {
         error = "NVN2: longitud de las instrucciones fuera del código (" + std::to_string(length) + ")";

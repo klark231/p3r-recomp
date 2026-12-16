@@ -65,9 +65,13 @@ bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nv
     switch (control[0x56]) {
         case 0: out.stage = Shader::Stage::VertexB; break;
         case 1: out.stage = Shader::Stage::Fragment; break;
+        // Geometry (NVN's stage order: vertex, pixel, geometry, tess control, tess evaluation, compute). P3R has one:
+        // Unreal's WriteToSliceMainGS, which routes each instance of a volume-texture draw to its slice (gl_Layer), for
+        // the tonemapper's 32x32x32 colour grading LUT. Without it every slice was drawn into slice 0.
+        case 2: out.stage = Shader::Stage::Geometry; break;
         case 5: out.stage = Shader::Stage::Compute; out.compute = true; break;
         default:
-            error = "NVN2: etapa " + std::to_string(control[0x56]) + " sin traducir (solo vertex, pixel y compute)";
+            error = "NVN2: etapa " + std::to_string(control[0x56]) + " sin traducir (solo vertex, pixel, geometry y compute)";
             return false;
     }
     const u32 header = out.compute ? 0 : 0x80;  // the SPH (compute code areas start with the first instruction)

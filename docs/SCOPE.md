@@ -98,3 +98,8 @@ carries them), and `CTRL=<print>.ctl shadertool <print>.code` translates one awa
 3. **NVN2 API** over the executor: its objects, its command buffer and its queue, the new functions as needed.
 4. **Ampere front end** for the translator: in (above). Next, what the game's own shaders need of it.
 5. Then: the picture, performance (the MH Rise port's CPU work), mods (Unreal containers in `xrd777/Content/Paks/~mods/`).
+
+Stages: vertex, pixel, geometry and compute are translated (NVN's stage numbers 0, 1, 2 and 5). P3R's only geometry
+shader is Unreal's WriteToSliceMainGS, which writes `gl_Layer` for the instanced draws that fill volume textures; the
+tonemapper's 32x32x32 colour grading LUT is one, and without it every slice landed in slice 0 (blown-out, crushed
+colours in the station).

@@ -261,7 +261,7 @@ inline bool looks_like_sph(uint32_t word) {
 // (vertex 1, pixel 2), compute without one, and the program ends where the control section says (+0x38, the length
 // with the SPH): the last instruction before that which isn't a NOP is the closing BRA to itself. True for every
 // shader of P3R's dumps whose code was its own (316) and false for every one that wasn't (another shader's code,
-// zeros). Stages other than vertex, pixel and compute are only checked for not being empty.
+// zeros). Tessellation stages are only checked for not being empty.
 inline bool nvn2_code_matches(const uint8_t* code, size_t size, const uint8_t* control) {
     const uint8_t stage = control[0x56];
     uint32_t length = 0, first = 0;
@@ -269,9 +269,13 @@ inline bool nvn2_code_matches(const uint8_t* code, size_t size, const uint8_t* c
     if (size < 16) return false;
     std::memcpy(&first, code, 4);
     const uint32_t header = stage == 5 ? 0 : 0x80;
-    if (stage == 5 ? looks_like_sph(first) : stage <= 1 && (!looks_like_sph(first) || (first & 0x1f) != stage + 1u))
+    // The SPH's type and shader kind for the stage: vertex 1/1, pixel 2/5, geometry 1/4.
+    const uint32_t kind = (first >> 10) & 0xf;
+    if (stage == 5 ? looks_like_sph(first)
+                   : stage <= 2 && (!looks_like_sph(first) || (first & 0x1f) != (stage == 1 ? 2u : 1u) ||
+                                    kind != (stage == 0 ? 1u : stage == 1 ? 5u : 4u)))
         return false;
-    if (stage > 1 && stage != 5) return length <= size && length > header;
+    if (stage > 2 && stage != 5) return length <= size && length > header;
     if (length > size || length <= header || (length - header) % 16) return false;
     for (uint32_t at = length - 16; at >= header; at -= 16) {
         uint32_t w[4];

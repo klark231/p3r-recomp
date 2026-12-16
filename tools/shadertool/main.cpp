@@ -2,6 +2,7 @@
 // shadertool: traduce en el Mac un shader NVN volcado por nnsdk/nvn/program.cpp a SPIR-V con el
 // mismo puente que usa la Flip (runtime/recompiler/nvn_shader) y lista sus recursos con su binding.
 // Uso: shadertool <shader.code> [salida.spv]
+//      CTRL=<print>.ctl shadertool <print>.code: a Switch 2 shader from <data>/nvn2_shaders
 //      shadertool --opt <entrada.spv> [salida.spv]: un SPIR-V por el optimizador de la Flip (nvnshader::optimize_spirv)
 
 #include <csignal>
@@ -127,7 +128,24 @@ int main(int argc, char** argv) {
     if (const char* ctrl_path = getenv("CTRL")) {  // CTRL=<sección de control>: datos de compute como en la Flip
         std::ifstream cf(ctrl_path, std::ios::binary);
         ctrl.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-        if (ctrl.size() >= 0x708 && !getenv("SIN_C1")) {  // c1 como en program.cpp (SIN_C1=1: como antes)
+        // Switch 2 (NVN2): <print>.ctl of <data>/nvn2_shaders (0xd8 bytes): c1 between +0x40 and +0x44, compute's
+        // thread group at +0x58 and shared memory at +0x64, as program.cpp's nvn2_to_nvn_layout reads them.
+        if (nvnshader::is_nvn2_control(ctrl.size() >= 8 ? ctrl.data() : nullptr) && ctrl.size() >= nvnshader::kNvn2ControlSize) {
+            uint32_t begin, end;
+            std::memcpy(&begin, &ctrl[0x40], 4);
+            std::memcpy(&end, &ctrl[0x44], 4);
+            if (end > begin && end - begin <= 0x10000 && end <= code.size()) {
+                options.constants = code.data() + begin;
+                options.constants_size = end - begin;
+            }
+            options.nvn2_control = ctrl.data();
+            options.compute_hint = ctrl[0x56] == 5;
+            if (options.compute_hint) {
+                std::memcpy(options.workgroup, &ctrl[0x58], 12);
+                std::memcpy(&options.shared_memory, &ctrl[0x64], 4);
+            }
+            for (uint32_t& w : options.workgroup) w = w ? w : 1;
+        } else if (ctrl.size() >= 0x708 && !getenv("SIN_C1")) {  // c1 como en program.cpp (SIN_C1=1: como antes)
             uint32_t begin, end;
             std::memcpy(&begin, &ctrl[0x700], 4);
             std::memcpy(&end, &ctrl[0x704], 4);
@@ -136,7 +154,7 @@ int main(int argc, char** argv) {
                 options.constants_size = end - begin;
             }
         }
-        if (ctrl.size() >= 0x758) {
+        if (ctrl.size() >= 0x758 && !options.nvn2_control) {
             uint32_t stage = 0;  // como program.cpp: +0x714 == 5 es compute (MH Rise no lleva la cabecera 0x12345679)
             std::memcpy(&stage, &ctrl[0x714], 4);
             options.compute_hint = stage == 5;

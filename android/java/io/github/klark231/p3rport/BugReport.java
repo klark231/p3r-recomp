@@ -72,6 +72,11 @@ final class BugReport {
             try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(out))) {
                 for (String name : new String[] {"log.txt", "log_1.txt", Ini.NAME, "game_settings.txt", "rutas.txt", "integer_textures.txt"})
                     if (folder != null) add(zip, new File(folder, name), name);
+                // The Switch 2 shaders the game bound (the runtime's dump_nvn2): what the shader translator is worked on with
+                File[] shaders = folder != null ? new File(folder, "nvn2_shaders").listFiles() : null;
+                if (shaders != null)
+                    for (File f : shaders)
+                        if (f.isFile()) add(zip, f, "nvn2_shaders/" + f.getName());
                 File[] dumps = new File(DUMPS).listFiles();
                 if (dumps != null)
                     for (File f : dumps)

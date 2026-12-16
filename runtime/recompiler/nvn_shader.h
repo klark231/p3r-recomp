@@ -237,7 +237,19 @@ struct Options {
     // (<datos>/sin_imagenes_enteras al traducir) un R32UI se declaraba OpTypeImage %float … R32ui (no válido en Vulkan:
     // VUID-StandaloneSpirv-Image-04965) y los atómicos ni se traducían.
     bool integer_images = true;
+    // Switch 2 (NVN2): the stage's NVN2 control section (magic 0x98761234, version 0xc9, 0xd8 bytes). The code is then
+    // Ampere (sm_86) machine code: 128-bit instructions with no scheduling words, after a 0x80-byte SPH in the graphics
+    // stages and from the first byte in compute. It's lowered into Maxwell code (Eden-NS2's frontend/ampere) that Eden's
+    // Maxwell frontend translates as any other: see translate. nullptr: a Switch 1 (NVN) shader.
+    const uint8_t* nvn2_control = nullptr;
 };
+
+// NVN2 control section (Switch 2): magic and version at +0, the instructions' length (SPH included) at +0x38, the c1
+// constant segment between +0x40 and +0x44 (offsets in the code area), the stage at +0x56 (0 vertex, 1 pixel, 5 compute,
+// 6 task, 7 mesh), the compute thread group at +0x58 (three u32) and shared memory at +0x64.
+constexpr uint32_t kNvn2ControlVersion = 0xc9;
+constexpr uint32_t kNvn2ControlSize = 0xd8;
+bool is_nvn2_control(const void* control);
 
 // Banco ficticio de las texturas que añade logic_or_targets (los de Maxwell van de 0 a 17).
 constexpr uint32_t kLogicOrBank = 0x100;

@@ -103,6 +103,42 @@ void dump_code(uint64_t code, const std::string& name) {
     }
 }
 
+// Switch 2 shaders, kept for working on the translator away from the phone: each one the game binds, once, as
+// <data>/nvn2_shaders/<print>.ctl (its NVN2 control section, 0xd8 bytes) and <print>.code (the code area: SPH,
+// instructions and c1). The bug report carries the folder. At most 4096 shaders and 96 MB; <data>/no_nvn2_dump: none.
+void dump_nvn2(uint64_t print, const void* control, uint64_t code, size_t bound) {
+    static std::mutex m;
+    static std::unordered_set<uint64_t> done;
+    static size_t bytes = 0;
+    static bool off = NVN_FLAG("no_nvn2_dump");
+    if (off || !print || !control) return;
+    const auto* c = static_cast<const uint8_t*>(control);
+    uint32_t end = 0;
+    memcpy(&end, c + 0x44, 4);  // the code area's length
+    const size_t n = std::min<size_t>(end, bound);
+    if (!n || n > 0x200000) return;
+    std::lock_guard lock(m);
+    if (done.size() >= 4096 || bytes + n > (96u << 20) || !done.insert(print).second) return;
+    const char* data = getenv("NIER_DATA");
+    const std::string dir = std::string(data ? data : "/sdcard/NieR") + "/nvn2_shaders";
+    mkdir(dir.c_str(), 0775);
+    char name[40];
+    snprintf(name, sizeof name, "/%016llx", static_cast<unsigned long long>(print));
+    std::vector<uint8_t> buf(n);
+    if (safe_copy(buf.data(), reinterpret_cast<const void*>(code), n) != n) return;
+    struct stat st;
+    if (stat((dir + name + ".code").c_str(), &st) == 0) return;  // from an earlier run
+    if (FILE* f = fopen((dir + name + ".ctl").c_str(), "wb")) {
+        fwrite(c, 1, nvnshader::kNvn2ControlSize, f);
+        fclose(f);
+    }
+    if (FILE* f = fopen((dir + name + ".code").c_str(), "wb")) {
+        fwrite(buf.data(), 1, n, f);
+        fclose(f);
+    }
+    bytes += n;
+}
+
 // Hasta dónde se puede leer código: el final del memory pool que lo contiene.
 size_t code_bound(uint64_t address) {
     size_t bound = 0;
@@ -353,6 +389,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         uint32_t stage = 0;
         memcpy(&stage, control + 0x714, 4);
         options.compute_hint = stage == 5;
+        if (nvnshader::is_nvn2_control(control)) options.nvn2_control = control;  // Switch 2: Ampere code
         options.vertex_b_offset = vertex_b_offset(control);
         if (options.vertex_b_offset) {  // en un vertex shader esos campos son sus programas, no el workgroup
             for (uint32_t& w : options.workgroup) w = 1;
@@ -377,6 +414,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         g_prints.insert(print);
     }
     if (!t_prefetch) record_shader(out, bound, print);
+    if (options.nvn2_control) dump_nvn2(print, options.nvn2_control, out.code, bound);
     // DEPURACIÓN: <datos>/volcar_huellas (una huella por línea, al arrancar): su código a <datos>/shaders/huella_<huella>
     // al traducirse, sin esperar a una traza (para shadertool: los geometry shaders no llegan a dibujar con MoltenVK).
     if (listed_in("volcar_huellas", print)) {
@@ -1139,12 +1177,41 @@ void prefetch(uint64_t code, const void* control) {
 // Se copian por contenido los kControlBytes que se leen (todo está en +0x700..+0x754): sin lo de detrás (un hash de
 // cada shader en +0x7d0) los 2223 códigos del juego dan 1355 secciones distintas, 2,5 MB si se llegaran a usar todas.
 // <datos>/sin_copia_control: como antes (el puntero del juego).
+// Switch 2 (NVN2, version 0xc9): the section is 0xd8 bytes with its fields elsewhere. The copy keeps it whole at +0 (where
+// translate_stage finds it for the translator, nvnshader::Options::nvn2_control) and also carries its fields where an
+// NVN section has them, so everything else reads it as it reads a Switch 1 shader's: +0x700 / +0x704 the c1 constant
+// segment (NVN2 +0x40 / +0x44: offsets in the code area, where the instructions end and the code area ends), +0x714 the
+// stage (+0x56: 0 vertex, 1 pixel, 5 compute), and for compute the thread group at +0x748 (+0x58) and shared memory at
+// +0x754 (+0x64). The rest stays zero: nothing of the game's memory after the section goes into the copy.
+bool nvn2_to_nvn_layout(const void* control, std::array<uint8_t, kControlBytes>& copy) {
+    copy.fill(0);
+    if (safe_copy(copy.data(), control, nvnshader::kNvn2ControlSize) != nvnshader::kNvn2ControlSize ||
+        !nvnshader::is_nvn2_control(copy.data()))
+        return false;
+    uint8_t* c = copy.data();
+    memcpy(c + 0x700, c + 0x40, 4);
+    memcpy(c + 0x704, c + 0x44, 4);
+    const uint32_t stage = c[0x56];
+    memcpy(c + 0x714, &stage, 4);
+    if (stage == 5) {
+        memcpy(c + 0x748, c + 0x58, 12);
+        memcpy(c + 0x754, c + 0x64, 4);
+    }
+    return true;
+}
+
 const void* keep_control(const void* control) {
     if (!control || NVN_FLAG("sin_copia_control")) return control;
     using Copy = std::array<uint8_t, kControlBytes>;
     Copy copy;
     uint32_t magic = 0;
-    if (safe_copy(copy.data(), control, copy.size()) == copy.size()) memcpy(&magic, copy.data(), 4);
+    uint8_t head[8] = {};
+    const bool nvn2 = safe_copy(head, control, sizeof head) == sizeof head && nvnshader::is_nvn2_control(head);
+    if (nvn2) {
+        if (nvn2_to_nvn_layout(control, copy)) magic = 0x98761234u;
+    } else if (safe_copy(copy.data(), control, copy.size()) == copy.size()) {
+        memcpy(&magic, copy.data(), 4);
+    }
     if (magic != 0x98761234u) {  // no es una sección de control (o no se puede leer entera): como antes
         static std::atomic<int> logged{0};
         if (nvn::first_times(logged, 8))
@@ -1167,6 +1234,7 @@ const void* keep_control(const void* control) {
 // (las que antes se leían mal) y lo dice en el log, con la huella buena para ponerle nombre (tools/shader_audit.py).
 void note_stale_control(const nvn::ProgramStage& s) {
     if (!s.game_control || s.game_control == s.control) return;
+    if (nvnshader::is_nvn2_control(s.control)) return;  // the copy is laid out otherwise (nvn2_to_nvn_layout)
     static std::atomic<int> checked{0}, stale{0};
     uint8_t now[kControlBytes] = {};
     const bool readable = safe_copy(now, s.game_control, sizeof now) == sizeof now;

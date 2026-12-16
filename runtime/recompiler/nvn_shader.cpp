@@ -19,6 +19,9 @@
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
+#include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/object_pool.h"
@@ -32,6 +35,97 @@ namespace nvnshader {
 
 namespace {
 
+// A Switch 2 stage lowered to Maxwell code (lower_nvn2): what NvnEnvironment reads in place of the game's code. Laid out
+// as Eden-NS2's environment lays it out, since its lowering and its address map count on it: the SPH (0x50 bytes; zeros
+// in compute) at address 0, then the lowered instructions with a Maxwell scheduling word wherever the address is a
+// multiple of 32, a padding word, and the map from native instruction to lowered address (AppendNativeAddressMap, read
+// back by TranslateProgramAddress for the targets of indirect branches).
+struct Nvn2Program {
+    std::vector<u64> words;
+    bool compute = false;
+    Shader::Stage stage = Shader::Stage::VertexB;
+    u32 texture_bound = ~0u;  // native TEX name their bank: the one the lowering needs, if any
+    u32 native_instructions = 0;
+};
+
+u32 read_u32(const uint8_t* p, size_t offset) {
+    u32 v;
+    std::memcpy(&v, p + offset, 4);
+    return v;
+}
+
+// Ampere code of an NVN2 stage to Maxwell code. The capture follows Eden-NS2's environment (InitializeNativeCode): read
+// up to the EXIT that ends the main program and its called functions (ProgramCaptureState), but never past the
+// instructions the control section counts; then on through the furthest target of the program's jump tables in c1.
+// Traps (BPT.TRAP behind a uniform guard: an assert in the game's shader) are taken as never reached, as on hardware
+// in a working game; Eden-NS2 proves the guard false from the bound constants, which aren't known when translating here.
+bool lower_nvn2(const uint8_t* code, size_t max_size, const Options& options, Nvn2Program& out, std::string& error) {
+    using Shader::Ampere::Instruction;
+    const uint8_t* control = options.nvn2_control;
+    switch (control[0x56]) {
+        case 0: out.stage = Shader::Stage::VertexB; break;
+        case 1: out.stage = Shader::Stage::Fragment; break;
+        case 5: out.stage = Shader::Stage::Compute; out.compute = true; break;
+        default:
+            error = "NVN2: etapa " + std::to_string(control[0x56]) + " sin traducir (solo vertex, pixel y compute)";
+            return false;
+    }
+    const u32 header = out.compute ? 0 : 0x80;
+    const u32 length = read_u32(control, 0x38);
+    if (length <= header || length > max_size || (length - header) % sizeof(Instruction)) {
+        error = "NVN2: longitud de las instrucciones fuera del código (" + std::to_string(length) + ")";
+        return false;
+    }
+    const u32 count = (length - header) / sizeof(Instruction);
+    const auto read = [&](u32 index) -> std::optional<Instruction> {
+        if (index >= count) return std::nullopt;
+        Instruction i;
+        std::memcpy(i.words.data(), code + header + size_t{index} * sizeof(Instruction), sizeof(Instruction));
+        return i;
+    };
+    std::vector<Instruction> native;
+    Shader::Ampere::ProgramCaptureState capture;
+    for (u32 index = 0; index < count; index++) {
+        native.push_back(*read(index));
+        const auto status = capture.Observe(native.back(), index);
+        if (status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
+            error = "NVN2: salto fuera del programa en la instrucción " + std::to_string(index);
+            return false;
+        }
+        if (status == Shader::Ampere::ProgramCaptureState::Result::Complete) break;
+    }
+    Shader::Ampere::ResolveCaptureIndirectBranches(native, capture, header, read, [&](u32 bank, u32 offset) -> u32 {
+        u32 v = 0;
+        if (bank == 1 && options.constants && offset + 4 <= options.constants_size)
+            std::memcpy(&v, options.constants + offset, 4);
+        return v;
+    });
+    std::vector<u32> traps;
+    for (u32 k = 0; k < native.size(); k++)
+        if (native[k].Bits(0, 12) == 0x95c) traps.push_back(k * sizeof(Instruction));
+    const Shader::Ampere::LoweredProgram lowered = Shader::Ampere::LowerToMaxwell(native, traps, true);
+    if (!lowered) {
+        char text[160];
+        const u32 at = lowered.error_offset / sizeof(Instruction);
+        const auto w = at < native.size() ? native[at].words : std::array<u32, 4>{};
+        std::snprintf(text, sizeof text, " (instrucción %#x de %zu: %08x %08x %08x %08x)", lowered.error_offset,
+                      native.size(), w[0], w[1], w[2], w[3]);
+        error = "NVN2: " + std::string(lowered.error) + text;
+        return false;
+    }
+    out.native_instructions = static_cast<u32>(native.size());
+    out.texture_bound = lowered.required_texture_buffer;
+    out.words.assign(sizeof(Shader::ProgramHeader) / sizeof(u64), 0);
+    if (!out.compute) std::memcpy(out.words.data(), code, sizeof(Shader::ProgramHeader));  // version 4 keeps version 3's first 0x50 bytes
+    for (const u64 instruction : lowered.instructions) {
+        if ((out.words.size() * sizeof(u64)) % 32 == 0) out.words.push_back(0);  // Maxwell scheduling word
+        out.words.push_back(instruction);
+    }
+    out.words.push_back(0);
+    Shader::Ampere::AppendNativeAddressMap(out.words, lowered.source_instruction_offsets);
+    return true;
+}
+
 class NvnEnvironment final : public Shader::Environment {
 public:
     // second: el segundo programa de un vertex shader doble (VertexB, en options.vertex_b_offset).
@@ -39,6 +133,14 @@ public:
         // En compute NVN deja toda la tabla del driver en c0 (handles en 0x168 + 8·i, SSBO en 0x310 + 16·k):
         // los TEX con índice inmediato leen ahí, no en c2 como en gráficos.
         : code_(code), max_size_(max_size), texture_bound_(compute ? 0 : options.texture_bound_buffer), options_(options) {
+        if (options.nvn2_control) {
+            nvn2_ = reinterpret_cast<const Nvn2Program*>(code);
+            stage = nvn2_->stage;
+            start_address = nvn2_->compute ? sizeof(Shader::ProgramHeader) : 0;
+            std::memcpy(&sph, nvn2_->words.data(), sizeof(sph));
+            if (nvn2_->texture_bound != ~0u) texture_bound_ = nvn2_->texture_bound;
+            return;
+        }
         if (compute) {
             stage = Shader::Stage::Compute;
             start_address = options.compute_code_offset;
@@ -69,6 +171,11 @@ public:
     }
 
     u64 ReadInstruction(u32 address) override {
+        if (nvn2_) {
+            if (address % 8 || address / 8 >= nvn2_->words.size())
+                throw Shader::RuntimeError("NVN2: instrucción rebajada fuera del programa: {:#x}", address);
+            return nvn2_->words[address / 8];
+        }
         u64 v = 0;
         if (address + sizeof v <= max_size_) std::memcpy(&v, code_ + address, sizeof v);
         return v;
@@ -128,8 +235,17 @@ public:
         return std::nullopt;
     }
     void Dump(u64, u64) override {}
+    // NVN2: the lowered code copies registers between its banks (uniform registers, shadow copies) and maps the native
+    // targets of indirect branches to its own addresses.
+    bool HasNativeRegisterCopies() const override { return nvn2_ != nullptr; }
+    u32 TranslateProgramAddress(u32 address) const override {
+        if (!nvn2_) return address;
+        if (const auto translated = Shader::Ampere::NativeProgramAddress(nvn2_->words, address)) return *translated;
+        throw Shader::RuntimeError("NVN2: destino de un salto indirecto fuera del programa: {:#x}", address);
+    }
 
 private:
+    const Nvn2Program* nvn2_ = nullptr;
     const uint8_t* code_;
     bool brx_ = false;
     size_t max_size_;
@@ -726,12 +842,32 @@ const char* stage_name(Stage s) {
     return "?";
 }
 
+bool is_nvn2_control(const void* control) {
+    if (!control) return false;
+    const auto* c = static_cast<const uint8_t*>(control);
+    return read_u32(c, 0) == 0x98761234u && read_u32(c, 4) == kNvn2ControlVersion;
+}
+
 bool translate(const uint8_t* code, size_t max_size, const Options& options, Translated& out) {
     out = {};
+    // Switch 2: the Ampere code lowered to Maxwell code first; the environment reads that (NvnEnvironment, nvn2_).
+    Nvn2Program nvn2;
+    if (options.nvn2_control) {
+        try {
+            if (!lower_nvn2(code, max_size, options, nvn2, out.error)) return false;
+        } catch (const std::exception& e) {
+            out.error = std::string("NVN2: ") + e.what();
+            return false;
+        }
+        code = reinterpret_cast<const uint8_t*>(&nvn2);
+        max_size = 0;
+    }
     uint32_t magic = 0;
-    if (max_size >= 4) std::memcpy(&magic, code, 4);
-    const bool compute = magic == kNvnComputeCodeMagic || (options.compute_hint && magic != kNvnCodeMagic);
-    if ((magic != kNvnCodeMagic && !compute) || max_size < kNvnHeaderSize + sizeof(Shader::ProgramHeader)) {
+    if (!options.nvn2_control && max_size >= 4) std::memcpy(&magic, code, 4);
+    const bool compute = options.nvn2_control ? nvn2.compute
+                                              : magic == kNvnComputeCodeMagic || (options.compute_hint && magic != kNvnCodeMagic);
+    if (!options.nvn2_control &&
+        ((magic != kNvnCodeMagic && !compute) || max_size < kNvnHeaderSize + sizeof(Shader::ProgramHeader))) {
         out.error = "no es código NVN";
         return false;
     }

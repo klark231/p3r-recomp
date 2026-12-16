@@ -52,10 +52,22 @@ it already does for GOD EATER 3.
 ### The translator
 
 The runtime's shader translator is Eden's shader recompiler (fetched by `tools/setup.sh`, `runtime/recompiler`):
-Maxwell code → Eden's IR → optimisation passes → SPIR-V. The Switch 2 translator is a second front end into the same
-IR: an Ampere decoder (instruction table, operands, predicates, the 128-bit control words) and a translator from its
-opcodes to IR, sharing everything after it with Maxwell (the passes, the SPIR-V back end, the caches). Own code, in
-C++, in this repository.
+Maxwell code → Eden's IR → optimisation passes → SPIR-V. Switch 2 code goes through the Ampere front end of
+[Eden-NS2-Android](https://github.com/Vivsi1/Eden-NS2-Android) (GPL-3.0-or-later; `src/shader_recompiler/frontend/ampere`
+and the changes it needs in the rest of the recompiler), added on top of this project's Eden patches by
+`tools/patches/eden-zzzzzzzzzzz-switch2-ampere.patch`. Its lowering rewrites each Ampere program as Maxwell code (uniform
+registers and scoreboard shadow copies in extra register banks, the native targets of indirect branches in an address
+map after the code) that Eden's Maxwell front end then translates as any other, sharing the passes, the SPIR-V back end
+and the caches.
+
+The bridge is `runtime/recompiler/nvn_shader.cpp` (`lower_nvn2`): the NVN2 control section (0xd8 bytes, version 0xc9)
+gives the stage (+0x56), the instructions' length (+0x38) and the c1 constant segment (+0x40..+0x44, where the jump
+tables of `BRX` are); the code area starts with the 0x80-byte SPH in graphics stages, whose first 0x50 bytes keep
+Maxwell's layout. `program.cpp` (`nvn2_to_nvn_layout`) keeps a copy of each control section with those fields also where
+an NVN section has them, so the rest of the runtime reads both alike. Vertex, pixel and compute shaders only for now.
+
+Every Switch 2 shader the game binds is saved once to `<data>/nvn2_shaders/<print>.ctl` and `.code` (the bug report
+carries them), and `CTRL=<print>.ctl shadertool <print>.code` translates one away from the phone.
 
 ## Plan
 
@@ -63,5 +75,5 @@ C++, in this repository.
    npdm read for its pool and system resource.
 2. **CPU side**: run until the game's first NVN2 call. The SDK gaps above, filled as the logs show them.
 3. **NVN2 API** over the executor: its objects, its command buffer and its queue, the new functions as needed.
-4. **Ampere front end** for the translator.
+4. **Ampere front end** for the translator: in (above). Next, what the game's own shaders need of it.
 5. Then: the picture, performance (the MH Rise port's CPU work), mods (Unreal containers in `xrd777/Content/Paks/~mods/`).

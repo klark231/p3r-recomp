@@ -31,6 +31,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "loader/imports.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/flags.h"
@@ -1306,7 +1307,7 @@ void retry_pending_nvn2_code(uint64_t address, uint64_t size, const char* when) 
 }  // namespace
 
 // Returns false when the stage is left pending (its memory held something else).
-bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stages, int k) {
+bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stages, int k, uint64_t caller) {
     if (!stage.code || stage.code_size || !nvnshader::is_nvn2_control(stage.control) ||
         NVN_FLAG("sin_copia_codigo_nvn2"))
         return true;
@@ -1315,6 +1316,35 @@ bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stage
     std::vector<uint8_t> code(length);
     if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) return true;
     if (!nvn2_code_fits(code.data(), code.size(), stage.control)) {
+        // The code the control describes often turns up there moments later (0.15 logs: copied at a later call). Wait
+        // for it a little, re-reading: up to 25 ms, once per stage; code another stage was given doesn't count.
+        // <data>/sin_espera_codigo_nvn2: no wait.
+        const auto start = std::chrono::steady_clock::now();
+        bool arrived = false;
+        if (!NVN_FLAG("sin_espera_codigo_nvn2")) {
+            while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(25)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                if (safe_copy(code.data(), reinterpret_cast<const void*>(stage.code), length) != length) break;
+                if (nvn2_code_fits(code.data(), code.size(), stage.control) &&
+                    !nvn2_kept_bytes(std::vector<uint8_t>(code), false)) {
+                    arrived = true;
+                    break;
+                }
+            }
+        }
+        const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        static std::atomic<int> waits_logged{0};
+        if (nvn::first_times(waits_logged, 32))
+            NVN_LOG("NVN2: código de la etapa %d (control de etapa %u, %u bytes, hilo %ld, llamada desde %s) %s tras %.2f ms\n", k,
+                    static_cast<const uint8_t*>(stage.control)[0x56], length, static_cast<long>(gettid()),
+                    describe_addr(caller).c_str(),
+                    arrived ? "llegó" : "no llegó", waited);
+        if (arrived) {
+            const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));
+            stage.code = reinterpret_cast<uint64_t>(copy->data());
+            stage.code_size = copy->size();
+            return true;
+        }
         static std::atomic<int> logged{0};
         if (nvn::first_times(logged, 24)) {
             std::string others;
@@ -2083,7 +2113,11 @@ nvn::Boolean nvnProgramInitialize(void* program, void*) {
 }
 void nvnProgramFinalize(void* program) { keep_program(program, g_programs.take(program), "finalizado"); }
 
+static nvn::Boolean set_shaders(void* program, int count, const ShaderData* stages, uint64_t caller);
 nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* stages) {
+    return set_shaders(program, count, stages, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+}
+static nvn::Boolean set_shaders(void* program, int count, const ShaderData* stages, uint64_t caller) {
     nvn::Program* p = g_programs.get(program);
     if (!p) return 0;
     for (nvn::ProgramStage& s : p->stages) {
@@ -2100,7 +2134,7 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
         p->stages[k].code = stages[k].code;
         p->stages[k].game_control = stages[k].control;
         p->stages[k].control = keep_control(stages[k].control);
-        if (!keep_nvn2_code(p->stages[k], count, stages, k)) pending.push_back(k);  // NVN2: the code is only there now
+        if (!keep_nvn2_code(p->stages[k], count, stages, k, caller)) pending.push_back(k);  // NVN2: the code is only there now
     }
     for (int k = 0; k < count; k++)  // traducidas antes del primer draw
         if (std::find(pending.begin(), pending.end(), static_cast<size_t>(k)) == pending.end())
@@ -2135,7 +2169,8 @@ static_assert(sizeof(ShaderDataExt) == 24);
 nvn::Boolean nvnProgramSetShadersExt(void* program, int count, const ShaderDataExt* stages) {
     std::vector<ShaderData> plain(count > 0 && stages ? count : 0);
     for (size_t k = 0; k < plain.size(); k++) plain[k] = {stages[k].code, stages[k].control};
-    return nvnProgramSetShaders(program, static_cast<int>(plain.size()), plain.data());
+    return set_shaders(program, static_cast<int>(plain.size()), plain.data(),
+                       reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 }
 
 // Subrutinas de GLSL: el traductor no las tiene (los shaders que las usen llaman siempre a la primera). Se acepta el

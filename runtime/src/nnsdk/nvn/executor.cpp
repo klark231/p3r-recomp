@@ -5686,6 +5686,17 @@ void Executor::write_texel_readbacks(InFlight& f) {
         }
         if (r.rows <= 1 && r.slices <= 1) {
             memcpy(r.dst, r.src, r.bytes);
+            // A 1x1 of four floats read by the CPU: in Unreal (P3R) the eye adaptation texel (exposure, average scene
+            // luminance), which the game also uses to pick its exposure path. Logged now and then, and in the traced frame.
+            if (r.bytes == 16) {
+                static int logged = 0;
+                if (nvn::first_times(logged, 24) || frame_ == trace_frame_ || frame_ % 600 == 0) {
+                    float v[4];
+                    memcpy(v, r.src, 16);
+                    NVN_LOG("%sf%llu 1x1 de 16 bytes devuelto a %p: %g %g %g %g\n", frame_ == trace_frame_ ? "F " : "",
+                            static_cast<unsigned long long>(frame_), static_cast<void*>(r.dst), v[0], v[1], v[2], v[3]);
+                }
+            }
             // DEPURACIÓN: <datos>/diag_1x1 escribe en el log cada texel de 1x1 devuelto (bytes; y como half si son 2 o 8).
             if (NVN_FLAG("diag_1x1")) {
                 static int logged = 0;

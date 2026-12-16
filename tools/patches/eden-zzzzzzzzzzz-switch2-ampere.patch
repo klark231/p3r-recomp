@@ -2412,10 +2412,10 @@ index 0000000..7b682de
 +} // namespace Shader::Ampere
 diff --git a/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
 new file mode 100644
-index 0000000..887714c
+index 0000000..345641f
 --- /dev/null
 +++ b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
-@@ -0,0 +1,3989 @@
+@@ -0,0 +1,3990 @@
 +// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Encoding reference: Mesa NAK sm70_encode.rs (MIT), Copyright 2022 Collabora, Ltd.
@@ -4574,8 +4574,8 @@ index 0000000..887714c
 +            // order (NAK's SM70 lowering; Ryujinx.Graphics.Shader's InstEmitAmpereMem.cs ATex, GPL-3.0-or-later): a first
 +            // block of the array index and the coordinates, a second of the handle, then the bias or level, the offsets,
 +            // and the depth reference (TEX, TLD4) or the sample (TLD). .SCR (60) spreads the whole sequence over Ra and Rb
-+            // (up to 4: 2 + 2, 3 as 2 + 1, 2 as 1 + 1). Both blocks are copied to the scratch registers 250.., the
-+            // results come back there and go to Ampere's layout: the first two to Rd, the others to Rc (or on from Rd).
++            // (up to 4: 2 + 2, 3 as 2 + 1, 2 as 1 + 1). Both blocks are copied to the scratch registers 248..253 (Eden's
++            // Maxwell TEX steps its register past the last one it reads, so 254 can't be read), the results come back there and go to Ampere's layout: the first two to Rd, the others to Rc (or on from Rd).
 +            const u32 kind = (opcode & 0xf) == 0x1 || (opcode & 0xf) == 0x0 ? 0 : (opcode & 0xf) == 0x4 || (opcode & 0xf) == 0x3 ? 1 : 2;  // TEX, TLD4, TLD
 +            const bool uniform_handle = opcode >= 0xf60;
 +            constexpr std::array<s32, 8> maxwell_dims{0, 2, 4, 6, 1, 3, -1, 7};  // Ampere 1D, 2D, 3D, cube, 1D[], 2D[], -, cube[]
@@ -4629,7 +4629,8 @@ index 0000000..887714c
 +                    return fail(index, "native texture source register");
 +            const u32 handle = uniform_handle ? uniform_register(insn.Bits(40, 6)) : sequence[first_count];
 +            const u32 meta_count = 1 + extra;
-+            if (handle == ~0U || first_count + meta_count > 5)
++            constexpr u32 scratch = 248;
++            if (handle == ~0U || first_count + meta_count > 6 || reserved_register > scratch)
 +                return fail(index, "native texture operand count");
 +            if (count && dest != 255) {
 +                for (u32 k = 0; k < count; ++k) {
@@ -4640,11 +4641,11 @@ index 0000000..887714c
 +            const auto copy = [&](u32 target, u32 source) {
 +                emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
 +            };
-+            for (u32 k = 0; k < first_count; ++k) copy(250 + k, sequence[k]);
-+            const u32 meta = 250 + first_count;
++            for (u32 k = 0; k < first_count; ++k) copy(scratch + k, sequence[k]);
++            const u32 meta = scratch + first_count;
 +            copy(meta, handle);
 +            for (u32 k = 0; k < extra; ++k) copy(meta + 1 + k, sequence[first_count + (uniform_handle ? 0U : 1U) + k]);
-+            const u64 common = predicate | 250 | (u64{250} << 8) | (u64{meta} << 20) | (u64(dimension) << 28) |
++            const u64 common = predicate | scratch | (u64{scratch} << 8) | (u64{meta} << 20) | (u64(dimension) << 28) |
 +                               (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) | (u64{7} << 51);
 +            if (kind == 0) {
 +                emit(0xde80000000000000ULL | common | (u64{offset} << 36) | (u64{lod} << 37) | (u64{compare} << 50));
@@ -4655,7 +4656,7 @@ index 0000000..887714c
 +            }
 +            if (dest != 255)
 +                for (u32 k = 0; k < count; ++k)
-+                    copy(second_dest != 255 && k >= 2 ? second_dest + k - 2 : static_cast<u32>(dest) + k, 250 + k);
++                    copy(second_dest != 255 && k >= 2 ? second_dest + k - 2 : static_cast<u32>(dest) + k, scratch + k);
 +            break;
 +        }
 +        case 0xb60: { // TEX, scalar 2D implicit-LOD sample
@@ -13403,7 +13404,7 @@ index 3c20b71..4890346 100644
 +
  } // namespace Shader::Optimization
 diff --git a/src/shader_recompiler/ir_opt/texture_pass.cpp b/src/shader_recompiler/ir_opt/texture_pass.cpp
-index cbbd368..5033528 100644
+index cbbd368..855091b 100644
 --- a/src/shader_recompiler/ir_opt/texture_pass.cpp
 +++ b/src/shader_recompiler/ir_opt/texture_pass.cpp
 @@ -19,6 +19,7 @@
@@ -13436,7 +13437,7 @@ index cbbd368..5033528 100644
      case IR::Opcode::BitwiseOr32: {
          // Un operando inmediato: el sampler fijo que el compilador ORea al índice de textura leído del cbuf. Sin esto la
          // búsqueda seguía por debajo del OR y el inmediato se perdía (y con él el sampler).
-@@ -619,10 +635,61 @@ std::optional<ConstBufferAddr> TrackLocal(const IR::Value& handle, Environment&
+@@ -619,10 +635,69 @@ std::optional<ConstBufferAddr> TrackLocal(const IR::Value& handle, Environment&
      return found;
  }
  
@@ -13485,23 +13486,31 @@ index cbbd368..5033528 100644
 +            ++buffer_references;
 +            return TextureInst{addr, &inst, block};
 +        }
-+        if (BufferTexture::ContainsLoadedHandle(inst.Arg(0))) {
-+            const auto* root = inst.Arg(0).TryInstRecursive();
-+            throw NotImplementedException("Unresolved buffer-backed texture expression {} after {} references ({} recovered origins)",
-+                root ? IR::NameOf(root->GetOpcode()) : "immediate", buffer_references, buffer_tracker.ResolvedCount());
-+        }
++        // The constant-buffer handle first: Persona 3 Reload's NVN2 pixel shaders sample behind a predicate whose register
++        // holds the handle only when the predicate is true, so the handle reaches the sample as a Phi with the register's
++        // other value (an earlier sample's result, data loaded from memory). Track resolves that conditional Phi
++        // (ResolveConditionalPhi); the loaded-handle check looked at every arm and refused 30 shaders (the materials of
++        // the base pass: the station drew no colour). A handle only found in memory is still refused.
 +        std::optional<ConstBufferAddr> track_addr;
 +        try {
 +            track_addr = TrackCached(inst.Arg(0), env, host_info, block);
 +        } catch (const NotImplementedException& error) {
++            if (BufferTexture::ContainsLoadedHandle(inst.Arg(0))) track_addr.reset();
++            else {
++                const auto* root = inst.Arg(0).TryInstRecursive();
++                throw NotImplementedException("Texture handle expression {} after {} buffer references: {}",
++                    root ? IR::NameOf(root->GetOpcode()) : "immediate", buffer_references, error.what());
++            }
++        }
++        if (!track_addr && BufferTexture::ContainsLoadedHandle(inst.Arg(0))) {
 +            const auto* root = inst.Arg(0).TryInstRecursive();
-+            throw NotImplementedException("Texture handle expression {} after {} buffer references: {}",
-+                root ? IR::NameOf(root->GetOpcode()) : "immediate", buffer_references, error.what());
++            throw NotImplementedException("Unresolved buffer-backed texture expression {} after {} references ({} recovered origins)",
++                root ? IR::NameOf(root->GetOpcode()) : "immediate", buffer_references, buffer_tracker.ResolvedCount());
 +        }
  
          std::string local_why;
          if (track_addr) {
-@@ -745,6 +812,10 @@ public:
+@@ -745,6 +820,10 @@ public:
  
      u32 Add(const TextureDescriptor& desc) {
          const u32 index{Add(texture_descriptors, desc, [&desc](const auto& existing) {
@@ -13512,7 +13521,7 @@ index cbbd368..5033528 100644
              return desc.type == existing.type && desc.is_depth == existing.is_depth &&
                     desc.has_secondary == existing.has_secondary &&
                     desc.cbuf_index == existing.cbuf_index &&
-@@ -754,8 +825,14 @@ public:
+@@ -754,8 +833,14 @@ public:
                     desc.secondary_cbuf_offset == existing.secondary_cbuf_offset &&
                     desc.secondary_shift_left == existing.secondary_shift_left &&
                     desc.count == existing.count && desc.size_shift == existing.size_shift &&
@@ -13528,7 +13537,7 @@ index cbbd368..5033528 100644
          // TODO: Read this from TIC
          texture_descriptors[index].is_multisample |= desc.is_multisample;
          texture_descriptors[index].is_integer |= desc.is_integer;
-@@ -863,13 +940,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -863,13 +948,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
      env.track_cache.clear();
      TextureInstVector to_replace;
      t_program = &program;
@@ -13545,7 +13554,7 @@ index cbbd368..5033528 100644
          }
      }
      // Sort instructions to visit textures by constant buffer index, then by offset
-@@ -918,14 +997,14 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -918,14 +1005,14 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
          bool is_multisample{false};
          switch (inst->GetOpcode()) {
          case IR::Opcode::ImageQueryDimensions:
@@ -13562,7 +13571,7 @@ index cbbd368..5033528 100644
                  PatchImageSampleImplicitLod(*texture_inst.block, *texture_inst.inst);
              }
              break;
-@@ -953,7 +1032,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -953,7 +1040,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
              break;
          }
          u32 index;
@@ -13571,7 +13580,7 @@ index cbbd368..5033528 100644
          u32 count = cbuf.count;
          switch (inst->GetOpcode()) {
          case IR::Opcode::ImageRead:
-@@ -1021,15 +1100,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -1021,15 +1108,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                      .size_shift = size_shift,
                  });
              } else {
@@ -13590,7 +13599,7 @@ index cbbd368..5033528 100644
                      const auto& all{program.info.texture_descriptors};
                      for (u32 k = 0; k < all.size(); k++) {
                          const TextureDescriptor& e{all[k]};
-@@ -1061,6 +1140,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -1061,6 +1148,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                          .size_shift = size_shift,
                          .handle_and_mask = cbuf.and_mask,
                          .handle_or = cbuf.or_imm,
@@ -13598,7 +13607,7 @@ index cbbd368..5033528 100644
                      });
                      flags.is_integer.Assign(is_integer ? 1 : 0);
                  }
-@@ -1074,7 +1154,8 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -1074,7 +1162,8 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
              const auto insert_point{IR::Block::InstructionList::s_iterator_to(*inst)};
              IR::IREmitter ir{*texture_inst.block, insert_point};
              const IR::U32 shift{ir.Imm32(size_shift)};
@@ -13608,7 +13617,7 @@ index cbbd368..5033528 100644
          } else {
              inst->SetArg(0, IR::Value{});
          }
-@@ -1087,6 +1168,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+@@ -1087,6 +1176,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
              }
          }
      }

@@ -606,20 +606,15 @@ pthread_mutex_t* _ZNSt3__112__get_sp_mutEPKv(const void* p) {
 void _ZNSt3__18__sp_mut4lockEv(pthread_mutex_t* m) { pthread_mutex_lock(m); }
 void _ZNSt3__18__sp_mut6unlockEv(pthread_mutex_t* m) { pthread_mutex_unlock(m); }
 
-// random_device: en la Switch es un mt19937 con la semilla por defecto (5489), sin entropía: da la misma secuencia en
-// cada arranque. Se hace igual, con el mersenne_twister del NDK sobre el mismo objeto: mismo layout (624 palabras de
-// 32 bits + índice), que son los 0x9c8 bytes que el juego reserva. El token se ignora, como allí.
-void _ZNSt3__113random_deviceC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE(void* self,
-                                                                                            const String*) {
-    new (self) Mt19937();
-}
-// (the base-object constructor too: Persona 3 Reload calls that one)
-void _ZNSt3__113random_deviceC2ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE(void* self,
-                                                                                            const String*) {
-    new (self) Mt19937();
-}
+// random_device. GOD EATER 3's libc++ (Switch) kept a whole mt19937 in the object (0x9c8 bytes the game reserved);
+// Persona 3 Reload's (Switch 2) keeps nothing in it: the game makes one in a byte of its stack (main+0x5383754, a
+// 0x30-byte frame) and only calls operator() to seed nn::npln's random numbers. So the object is never written (doing
+// it smashed the stack and the game died in its constructors) and each call is a number from the system's generator.
+void _ZNSt3__113random_deviceC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE(void*, const String*) {}
+void _ZNSt3__113random_deviceC2ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE(void*, const String*) {}
 void _ZNSt3__113random_deviceD1Ev(void*) {}
-unsigned _ZNSt3__113random_deviceclEv(void* self) { return (*static_cast<Mt19937*>(self))(); }
+void _ZNSt3__113random_deviceD2Ev(void*) {}
+unsigned _ZNSt3__113random_deviceclEv(void*) { return arc4random(); }
 
 // std::mutex y std::condition_variable: por dirección, sobre los de nn::os.
 void _ZNSt3__15mutex4lockEv(os::MutexType* m) { os::LockMutex(m); }

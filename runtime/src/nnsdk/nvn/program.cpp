@@ -31,7 +31,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "loader/imports.h"
+#include "nnsdk/runtime.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/flags.h"
@@ -1334,11 +1334,17 @@ bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stage
         }
         const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         static std::atomic<int> waits_logged{0};
-        if (nvn::first_times(waits_logged, 32))
-            NVN_LOG("NVN2: código de la etapa %d (control de etapa %u, %u bytes, hilo %ld, llamada desde %s) %s tras %.2f ms\n", k,
-                    static_cast<const uint8_t*>(stage.control)[0x56], length, static_cast<long>(gettid()),
-                    describe_addr(caller).c_str(),
+        if (nvn::first_times(waits_logged, 32)) {
+            // The game's call site, as main+offset (libnnsdk has no loader symbols: nnsdk::host's main, as mem.cpp does).
+            const auto& h = nnsdk::host();
+            const auto base = reinterpret_cast<uint64_t>(h.main_base);
+            const bool in_main = caller >= base && caller < base + h.main_size;
+            NVN_LOG("NVN2: código de la etapa %d (control de etapa %u, %u bytes, hilo %ld, llamada desde %s0x%llx) %s tras "
+                    "%.2f ms\n",
+                    k, static_cast<const uint8_t*>(stage.control)[0x56], length, static_cast<long>(gettid()),
+                    in_main ? "main+" : "", static_cast<unsigned long long>(in_main ? caller - base : caller),
                     arrived ? "llegó" : "no llegó", waited);
+        }
         if (arrived) {
             const std::vector<uint8_t>* copy = keep_nvn2_bytes(std::move(code));
             stage.code = reinterpret_cast<uint64_t>(copy->data());

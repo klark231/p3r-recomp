@@ -8,6 +8,7 @@
 
 #include <pthread.h>
 #include <sys/resource.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -70,7 +71,7 @@ void start_warmup();
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
-constexpr uint32_t kKeyVersion = 18;  // 18: GS de paso marcado (Translated::geometry_passthrough) y variante de captura de transform feedback (Xenoblade 3); 17: vertex shader en dos programas, VertexA + VertexB (glslc del SDK 8, Catherine: Full Body); 15: barreras condicionales en flujo uniforme, dentro (UniformBarrierPass; eden-zzzzzzzzz-barreras-uniformes.patch); 13: los image buffers llevan is_written e is_integer (texel buffers en el ejecutor); 12: Unreal Engine 5 (imágenes atómicas enteras, PRMT, IMUL32I, handles en memoria local; eden-zzzzzzz-unreal-engine-5.patch); 11: 11: la consulta de tamaño (TXQ) usa el descriptor de quien muestrea la misma textura (eden-zzzzzz-txq-comparte-descriptor.patch); 10: QuadBroadcast/QuadSwap sin subgrupos en la etapa = valor propio (eden-zzzzz-quad-sin-subgrupos.patch); 9: FSWZADD 0xD7 con operando U32 y sus usos sin QuadBroadcast por carril de gl_FragCoord (Castlevania); 3: gl_FragDepth sin convertir de DepthMode; 4: texturas enteras (Xenoblade); 5: transform feedback emulado; 6: derivadas gruesas (QuadBroadcast de FSWZADD 0xD7) como OpDPdx/yCoarse; 7: sin VariablePointersStorageBuffer en shaders sin storage buffers (eden-zzz-cas-solo-con-ssbo.patch); 8: F2I con abs en el bit 49 y neg en el 45 (eden-zzzz-f2i-abs-neg.patch)
+constexpr uint32_t kKeyVersion = 19;  // 19: Switch 2 code copied at nvnProgramSetShaders (what was cached under a print was another shader); 18: GS de paso marcado (Translated::geometry_passthrough) y variante de captura de transform feedback (Xenoblade 3); 17: vertex shader en dos programas, VertexA + VertexB (glslc del SDK 8, Catherine: Full Body); 15: barreras condicionales en flujo uniforme, dentro (UniformBarrierPass; eden-zzzzzzzzz-barreras-uniformes.patch); 13: los image buffers llevan is_written e is_integer (texel buffers en el ejecutor); 12: Unreal Engine 5 (imágenes atómicas enteras, PRMT, IMUL32I, handles en memoria local; eden-zzzzzzz-unreal-engine-5.patch); 11: 11: la consulta de tamaño (TXQ) usa el descriptor de quien muestrea la misma textura (eden-zzzzzz-txq-comparte-descriptor.patch); 10: QuadBroadcast/QuadSwap sin subgrupos en la etapa = valor propio (eden-zzzzz-quad-sin-subgrupos.patch); 9: FSWZADD 0xD7 con operando U32 y sus usos sin QuadBroadcast por carril de gl_FragCoord (Castlevania); 3: gl_FragDepth sin convertir de DepthMode; 4: texturas enteras (Xenoblade); 5: transform feedback emulado; 6: derivadas gruesas (QuadBroadcast de FSWZADD 0xD7) como OpDPdx/yCoarse; 7: sin VariablePointersStorageBuffer en shaders sin storage buffers (eden-zzz-cas-solo-con-ssbo.patch); 8: F2I con abs en el bit 49 y neg en el 45 (eden-zzzz-f2i-abs-neg.patch)
 
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/sin_cache_spirv al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
@@ -1067,9 +1068,29 @@ void warmup_loop(std::string dir) {
     nvn::hud::warmup_progress(-1, 0);  // done: the overlay goes back to the pipelines being built
 }
 
+// Builds before 0.10 read Switch 2 code after the game had written the next shader over it (keep_nvn2_code): what they
+// recorded is another shader's code under a print. Thrown away once: the shader pack (the warm-up would translate it
+// and the driver build it), its done list and the switch2_shaders dumps. <data>/switch2_code.v2 marks it done.
+void drop_stale_switch2_records(const std::string& dir) {
+    const std::string mark = dir + "/switch2_code.v2";
+    if (access(mark.c_str(), F_OK) == 0) return;
+    unlink((dir + kPackName).c_str());
+    unlink((dir + "/spirv_warm.done").c_str());
+    for (const char* folder : {"/switch2_shaders", "/nvn2_shaders"}) {
+        if (DIR* d = opendir((dir + folder).c_str())) {
+            while (dirent* e = readdir(d))
+                if (e->d_name[0] != '.') unlink((dir + folder + "/" + e->d_name).c_str());
+            closedir(d);
+        }
+    }
+    if (FILE* f = fopen(mark.c_str(), "w")) fclose(f);
+    NVN_LOG("Switch 2: shader pack and shader dumps of earlier builds deleted (their code was another shader's)\n");
+}
+
 void start_warmup() {
-    if (NVN_FLAG("sin_cache_spirv")) return;
     const std::string dir = data_dir();
+    drop_stale_switch2_records(dir);
+    if (NVN_FLAG("sin_cache_spirv")) return;
     if (access((dir + kPackName).c_str(), R_OK) != 0 && access((dir + kGamePackName).c_str(), R_OK) != 0) return;
     std::thread(warmup_loop, dir).detach();  // lives as long as the process
 }
@@ -1200,45 +1221,12 @@ bool nvn2_to_nvn_layout(const void* control, std::array<uint8_t, kControlBytes>&
     return true;
 }
 
-// NVN2 stages: the code is copied when the executor first uses the stage (ensure_translated), not when the game sets it
-// (nvnProgramSetShaders) or records a bind (snapshot_program) as for NVN. Persona 3 Reload (Unreal's NVN2 RHI) fills
-// a shader's code area only after both, by the time the GPU runs the commands: read at SetShaders (0.8) or at the
-// recorded bind (0.7), 25 different pixel and compute stages started with the same 0x100 bytes (what was there before:
-// another shader's SPH and first instructions) and went on with that shader's data ("unsupported native opcode" at 0x80
-// with ffffffff, an SPH read as the first instruction of a compute shader). The executor runs the game's commands in
-// order (a CopyBuffer into the code is a memmove when it runs), so at the first use the code is the one the GPU would
-// read. Copied then (the code area, control +0x44 bytes, once per content), so variants made later read the same.
-// <data>/sin_copia_codigo_nvn2: translated from the game's memory each time, as NVN's code without a snapshot.
-// DEPURACIÓN (Switch 2): where a stage's code is and what its first 0x100 bytes hash to, at SetShaders and at the first
-// use, for the first 96 stages of each: whether different shaders really share an address, and whether the code
-// changes between the two.
-void log_nvn2_code(const char* when, uint64_t code, const void* control) {
-    static std::atomic<int> logged[2];
-    const bool use = when[0] == 'u';
-    if (!nvnshader::is_nvn2_control(control) || !nvn::first_times(logged[use], 96)) return;
-    uint8_t head[0x100] = {};
-    const size_t n = safe_copy(head, reinterpret_cast<const void*>(code), sizeof head);
-    uint64_t h = 0xcbf29ce484222325ULL;
-    for (size_t k = 0; k < n; k++) h = (h ^ head[k]) * 0x100000001b3ULL;
-    uint64_t pool_base = 0, pool_size = 0;
-    nvn::g_memory_pools.find_if([&](const void*, const nvn::MemoryPool& p) {
-        auto start = reinterpret_cast<uint64_t>(p.storage);
-        if (code < start || code >= start + p.size) return false;
-        pool_base = start, pool_size = p.size;
-        return true;
-    });
-    const auto* c = static_cast<const uint8_t*>(control);
-    uint32_t length = 0, area = 0;
-    memcpy(&length, c + 0x38, 4);
-    memcpy(&area, c + 0x44, 4);
-    NVN_LOG("NVN2 code (%s): %#llx (pool %#llx +%#llx of %llu KB), stage %u, %#x/%#x bytes, first 0x100 bytes %016llx "
-            "(%02x%02x%02x%02x %02x%02x%02x%02x at 0x80)\n",
-            when, static_cast<unsigned long long>(code), static_cast<unsigned long long>(pool_base),
-            static_cast<unsigned long long>(pool_base ? code - pool_base : 0), static_cast<unsigned long long>(pool_size >> 10),
-            c[0x56], length, area, static_cast<unsigned long long>(h), head[0x83], head[0x82], head[0x81], head[0x80],
-            head[0x87], head[0x86], head[0x85], head[0x84]);
-}
-
+// NVN2 consumes a stage's code in nvnProgramSetShaders, as NVN does its control section: Persona 3 Reload (Unreal's
+// NVN2 RHI) writes every shader to the same staging memory (one address, pool +0x19b00), sets it and writes the next
+// one over it. Logged at both moments (0.9): at SetShaders each stage held its own code; by its first use all of them
+// held the last shader written. The code area (control +0x44 bytes) is copied there, once per content, and the stage
+// points at the copy, which stays for the whole run (variants read it too). snapshot_program leaves NVN2 stages alone.
+// <data>/sin_copia_codigo_nvn2: the game's memory, as NVN's code.
 void keep_nvn2_code(nvn::ProgramStage& stage) {
     if (!stage.code || stage.code_size || !nvnshader::is_nvn2_control(stage.control) ||
         NVN_FLAG("sin_copia_codigo_nvn2"))
@@ -1327,7 +1315,7 @@ void nvn::snapshot_program(Program& program) {
     std::lock_guard lock(m);
     for (ProgramStage& s : program.stages) {
         if (s.code_size || s.tried || !s.code || !s.control) continue;
-        if (nvnshader::is_nvn2_control(s.control)) continue;  // copied at its first use instead (keep_nvn2_code)
+        if (nvnshader::is_nvn2_control(s.control)) continue;  // copied at nvnProgramSetShaders (keep_nvn2_code)
         note_stale_control(s);
         Snapshot snap;
         if (!take_snapshot(s.code, s.control, snap)) continue;
@@ -1433,8 +1421,6 @@ bool deferrable(uint64_t print) { return deferrable_prints().count(print) != 0; 
 // pintan cada frame, y no enlaza ninguna etapa del programa mientras falte alguna (sus draws no se dibujan).
 bool nvn::ensure_translated(ProgramStage& stage, bool defer_graphics) {
     if (!stage.tried) {
-        log_nvn2_code("use", stage.code, stage.control);
-        keep_nvn2_code(stage);  // NVN2: the code as it is now, when the GPU would read it
         set_stage_constants(stage);
         defer_graphics = defer_graphics && !NVN_FLAG("sin_aplazar_graficos");
         const bool defer = (defer_graphics || !deferrable_prints().empty()) && !NVN_FLAG("sin_aplazar");
@@ -2017,7 +2003,7 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
         p->stages[k].code = stages[k].code;
         p->stages[k].game_control = stages[k].control;
         p->stages[k].control = keep_control(stages[k].control);
-        log_nvn2_code("set", stages[k].code, p->stages[k].control);
+        keep_nvn2_code(p->stages[k]);  // NVN2: the code is only there now
     }
     for (int k = 0; k < count; k++) prefetch(p->stages[k].code, p->stages[k].control);  // traducidas antes del primer draw
     // Única en toda la ejecución: un Program nuevo puede reutilizar la memoria de otro ya finalizado, y las

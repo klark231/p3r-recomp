@@ -11859,6 +11859,14 @@ bool Executor::pointer_storage(int stage, const Resource& r, BufferRange& range)
         pointer_extents_[start] = end;
         extent = end - address;
     }
+    // The game's buffer that holds it, when there is one: up to the end of the pool a GPU-written buffer shared its overlay
+    // with whatever the CPU writes after it in the pool (P3R: the lightmap data the GPU scene's compute scatters there,
+    // beside the upload area the CPU rewrites each frame); a CPU write there threw the GPU's data away with it, and the
+    // station's materials read garbage lightmap scales (red in the thousands, Inf) until a menu made the game upload it all
+    // again. <data>/ssbo_puntero_hasta_pool: to the end of the pool, as before.
+    static const bool to_pool = NVN_FLAG("ssbo_puntero_hasta_pool");
+    if (const uint64_t end = to_pool ? 0 : nvn::buffer_end(address); end > address)
+        extent = std::min<uint64_t>(extent, end - address);
     range.address = address;
     range.size = std::min<uint64_t>(extent, kPointerStorageMax);
     static int logged = 0;

@@ -482,6 +482,8 @@ uint64_t last_submit();
 void note_cpu_flush(uint64_t address, uint64_t size);
 // The same flush, for Switch 2 shader code still waiting in the game's staging memory (program.cpp, keep_nvn2_code).
 void nvn2_code_flushed(uint64_t address, uint64_t size);
+// The end of the smallest game buffer (nvnBufferInitialize) holding address, or 0 (buffer.cpp).
+uint64_t buffer_end(uint64_t address);
 // Un NVNsync queda señalado al terminar ese envío (queue.cpp; FenceSync de la cola y del command buffer).
 void sync_signal_at(void* sync, uint64_t submit);
 // NVNevent (queue.cpp): el valor de 32 bits de un evento (nullptr si no está inicializado) y cómo lo cambia una señal

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
+#include <mutex>
 
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/nvn.h"
@@ -28,7 +30,39 @@ struct Buffer {
 
 nvn::Objects<Buffer> g_buffers;
 
+// The game's buffers by address (start -> end, several per start), for nvn::buffer_end: how far a raw GPU pointer's
+// buffer goes (executor.cpp, pointer_storage).
+std::mutex g_ranges_mutex;
+std::multimap<uint64_t, uint64_t> g_ranges;
+
+void add_range(uint64_t start, uint64_t size) {
+    if (!size) return;
+    std::lock_guard lock(g_ranges_mutex);
+    g_ranges.emplace(start, start + size);
+}
+void remove_range(uint64_t start, uint64_t size) {
+    std::lock_guard lock(g_ranges_mutex);
+    auto [first, last] = g_ranges.equal_range(start);
+    for (auto it = first; it != last; ++it)
+        if (it->second == start + size) {
+            g_ranges.erase(it);
+            return;
+        }
+}
+
 }  // namespace
+
+// The end of the smallest of the game's buffers that holds address (0 if none): of the 64 that start closest below it.
+uint64_t nvn::buffer_end(uint64_t address) {
+    std::lock_guard lock(g_ranges_mutex);
+    uint64_t best = 0;
+    auto it = g_ranges.upper_bound(address);
+    for (int n = 0; n < 64 && it != g_ranges.begin(); n++) {
+        --it;
+        if (it->second > address && (!best || it->second < best)) best = it->second;
+    }
+    return best;
+}
 
 extern "C" {
 
@@ -54,9 +88,13 @@ nvn::Boolean nvnBufferInitialize(void* buffer, const BufferBuilder* b) {
     buf.offset = b->offset;
     static std::atomic<uint64_t> next_id{1};
     buf.debug_id = next_id++;
+    add_range(reinterpret_cast<uint64_t>(buf.data), buf.size);
     return 1;
 }
-void nvnBufferFinalize(void* buffer) { g_buffers.destroy(buffer); }
+void nvnBufferFinalize(void* buffer) {
+    if (Buffer* b = g_buffers.get(buffer)) remove_range(reinterpret_cast<uint64_t>(b->data), b->size);
+    g_buffers.destroy(buffer);
+}
 
 void* nvnBufferMap(const void* buffer) {
     Buffer* b = g_buffers.get(buffer);

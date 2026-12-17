@@ -80,6 +80,7 @@ add_library(nnsdk SHARED
   src/nnsdk/bcat.cpp
   src/nnsdk/cheats.cpp
   src/nnsdk/game_speed.cpp
+  src/nnsdk/ue_cvars.cpp
   src/nnsdk/crypto.cpp
   src/nnsdk/cxx_ios.cpp
   src/nnsdk/ec.cpp

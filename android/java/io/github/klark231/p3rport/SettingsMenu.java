@@ -486,6 +486,39 @@ final class SettingsMenu {
     }
 
     private void buildGraphics() {
+        header(tr("Game quality", "游戏画质"));
+        final String[] levels = {null, "1", "2", "3"};
+        choice(tr("Unreal quality", "虚幻画质预设"),
+                tr("Lowers the game's own Unreal Engine settings, so it draws less instead of the port shrinking what it "
+                        + "draws. Balanced: 75 % resolution, shorter shadows, no ambient occlusion, depth of field or motion "
+                        + "blur. Performance: 65 %, one shadow band, no reflections, lighter bloom and view distance. Extreme: "
+                        + "50 %, no shadows, fog, reflections or post effects, few GPU particles. Applies within a second.",
+                        "降低游戏自身的虚幻引擎设置，让游戏少画内容，而不是由移植层缩小画面。均衡：75% 分辨率，阴影缩短，关闭环境光遮蔽、景深与动态模糊。"
+                        + "性能：65%，仅一段阴影，关闭反射，减弱泛光与视距。极限：50%，关闭阴影、雾、反射与后期效果，大幅减少 GPU 粒子。约一秒内生效。"),
+                new String[] {tr("Game's own", "游戏默认"), tr("Balanced", "均衡"), tr("Performance", "性能"), tr("Extreme", "极限")},
+                () -> {
+                    String v = ini.get("ue_calidad");
+                    for (int i = 1; i < levels.length; i++)
+                        if (levels[i].equals(v == null ? null : v.trim())) return i;
+                    return 0;
+                }, v -> ini.set("ue_calidad", levels[v]));
+        final int[] percents = {100, 90, 80, 75, 67, 60, 50};
+        choice(tr("Render resolution", "渲染分辨率"),
+                tr("The 3D scene's size inside the game (lighting and post-processing included), upscaled once at the "
+                        + "end. Over the preset's. Applies within a second.",
+                        "游戏内 3D 场景的渲染尺寸（含光照与后期），最后统一放大。优先于预设。约一秒内生效。"),
+                new String[] {tr("Preset's / game's", "按预设/游戏"), "90 %", "80 %", "75 %", "67 %", "60 %", "50 %"},
+                () -> {
+                    String v = ini.get("ue_resolucion");
+                    try {
+                        int p = Integer.parseInt(v == null ? "" : v.trim());
+                        for (int i = 1; i < percents.length; i++)
+                            if (percents[i] == p) return i;
+                    } catch (NumberFormatException e) {
+                    }
+                    return 0;
+                }, v -> ini.set("ue_resolucion", v == 0 ? null : Integer.toString(percents[v])));
+
         header(tr("Shadows", "阴影"));
         flag(tr("Shadows", "阴影"),
                 tr("All of them: characters, Aragami and scenery. Off, the shadow maps aren't drawn: less work for a weak "

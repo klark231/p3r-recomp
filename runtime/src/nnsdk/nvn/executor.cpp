@@ -3902,6 +3902,15 @@ private:
     // escrito por la GPU se perdía (VK_ERROR_DEVICE_LOST al poco). Con wb_mutex_, que la entrega tiene mientras copia,
     // se vuelve a mirar.
     bool overlay_unchanged(uint64_t address, Overlay& o);
+    // The game's bytes under each overlay in use, as they were when its cpu_hash was taken (keep_cpu_writes_in_overlays).
+    struct CpuShadow {
+        uint64_t hash = 0;
+        std::vector<uint8_t> bytes;
+    };
+    std::unordered_map<uint64_t, CpuShadow> cpu_shadows_;
+    size_t cpu_shadow_bytes_ = 0;
+    static constexpr uint64_t kCpuShadowMax = 8u << 20, kCpuShadowTotal = 48u << 20;
+    void keep_cpu_writes_in_overlays();
     // El overlay de un rango que escribe un shader (lo crea si hace falta). may_copy = false con un render pass abierto
     // o con descriptores ya grabados: sin copias en la GPU, así que no se une con los que solapa (se sustituyen, como antes).
     const Overlay* make_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_copy = true);
@@ -6117,6 +6126,7 @@ void Executor::run(const std::vector<const CommandList*>& lists, const std::vect
     begin();
     apply_astc_results();
     if (flushes && !flushes->empty() && !NVN_FLAG("sin_vaciados")) apply_cpu_flushes(*flushes);
+    keep_cpu_writes_in_overlays();
     if (NVN_FLAG("espejos_al_empezar")) preload_mirrors();
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
@@ -15627,6 +15637,106 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
     if (it == delivered_hash_.end() || it->second != now) return false;
     o.cpu_hash = now;  // lo entregamos nosotros: la GPU sigue mandando
     return true;
+}
+
+// A buffer the GPU writes in part and the CPU in another part: Unreal's GPU scene keeps the lightmap data of every
+// primitive in one buffer, scattered into by a compute shader, with the CPU writing its upload area in the same range
+// without flushing (Persona 3 Reload: 0x...c9ce00+3027456, 130560 bytes of it rewritten by the CPU every few frames). The
+// overlay's fingerprint saw the CPU's write and the whole overlay went, the GPU's lightmap scales with it: the scenery's
+// materials then read the stale bytes of the game's memory (red in the tens of thousands, Inf) until the game uploaded
+// everything again (opening the menu); after an area change, for good. So, at the start of each submit, the overlays
+// used in the last few have their game bytes compared with the copy taken with their fingerprint; only the stretches the
+// CPU changed are copied into the overlay (patch_overlay) and the rest of the GPU's data stays. Up to kCpuShadowMax per
+// overlay and kCpuShadowTotal in all; past that, an overlay goes as before. <datos>/sin_mezclar_cpu: as before.
+void Executor::keep_cpu_writes_in_overlays() {
+    static const bool off = NVN_FLAG("sin_mezclar_cpu");
+    if (off || !keep_gpu_overlays_) return;
+    // Copies of overlays that are gone, or changed size, go first.
+    for (auto it = cpu_shadows_.begin(); it != cpu_shadows_.end();) {
+        auto o = overlays_.find(it->first);
+        if (o == overlays_.end() || o->second.size != it->second.bytes.size()) {
+            cpu_shadow_bytes_ -= it->second.bytes.size();
+            it = cpu_shadows_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    constexpr uint64_t kRecent = 8, kGap = 256;
+    std::vector<std::pair<uint64_t, uint64_t>> runs;
+    for (auto it = overlays_.begin(); it != overlays_.end();) {
+        const uint64_t start = it->first;
+        Overlay& o = it->second;
+        auto next = std::next(it);
+        if (!o.buffer || !o.writers || o.size < kGap || o.size > kCpuShadowMax || submit_index_ - o.checked > kRecent) {
+            it = next;
+            continue;
+        }
+        const uint8_t* mem = reinterpret_cast<const uint8_t*>(start);
+        const uint64_t now = overlay_hash(mem, o.size);
+        auto sh = cpu_shadows_.find(start);
+        if (now == o.cpu_hash) {  // unchanged: the copy, if it has none yet (or an older one) and there is room
+            if (sh == cpu_shadows_.end()) {
+                if (cpu_shadow_bytes_ + o.size <= kCpuShadowTotal) {
+                    CpuShadow& c = cpu_shadows_[start];
+                    c.bytes.assign(mem, mem + o.size);
+                    c.hash = now;
+                    cpu_shadow_bytes_ += o.size;
+                }
+            } else if (sh->second.hash != now) {
+                memcpy(sh->second.bytes.data(), mem, o.size);
+                sh->second.hash = now;
+            }
+            it = next;
+            continue;
+        }
+        if (sh == cpu_shadows_.end() || sh->second.hash != o.cpu_hash) {  // no copy from that fingerprint: as before
+            it = next;
+            continue;
+        }
+        {  // ours (a readback delivered to the game's memory): the GPU still rules, as in overlay_unchanged
+            std::lock_guard lock(wb_mutex_);
+            if (auto d = delivered_hash_.find(start); d != delivered_hash_.end() && d->second == now) {
+                o.cpu_hash = now;
+                memcpy(sh->second.bytes.data(), mem, o.size);
+                sh->second.hash = now;
+                it = next;
+                continue;
+            }
+        }
+        // The stretches the CPU changed, in 256-byte blocks, joined across gaps shorter than a block.
+        runs.clear();
+        std::vector<uint8_t>& ref = sh->second.bytes;
+        for (uint64_t at = 0; at < o.size; at += kGap) {
+            const uint64_t len = std::min<uint64_t>(kGap, o.size - at);
+            if (memcmp(mem + at, ref.data() + at, len) == 0) continue;
+            if (!runs.empty() && runs.back().first + runs.back().second + kGap >= at)
+                runs.back().second = at + len - runs.back().first;
+            else
+                runs.push_back({at, len});
+        }
+        uint64_t changed = 0;
+        for (const auto& [at, len] : runs) changed += len;
+        if (runs.empty() || changed * 2 > o.size) {  // nothing to tell apart, or most of it rewritten: as before
+            it = next;
+            continue;
+        }
+        for (const auto& [at, len] : runs) {
+            memcpy(ref.data() + at, mem + at, len);  // before the patch: what it copies is what the copy now holds
+            patch_overlay(it, start + at, len);
+            if (overlays_.find(start) == overlays_.end()) break;  // no staging: patch_overlay dropped it
+        }
+        if (auto o2 = overlays_.find(start); o2 != overlays_.end()) {
+            sh->second.hash = o2->second.cpu_hash;
+            if (overlay_hash(ref.data(), ref.size()) != o2->second.cpu_hash) sh->second.hash = 0;  // the CPU wrote meanwhile
+        }
+        static long long logged = 0;  // DEPURACIÓN
+        if (nvn::first_then_every(logged, 8, 1000))
+            NVN_LOG("overlay %#llx+%llu: la CPU cambió %llu bytes en %zu trozos sin vaciar; solo esos pasan al overlay, lo "
+                    "de la GPU se queda (%lld veces)\n",
+                    static_cast<unsigned long long>(start), static_cast<unsigned long long>(o.size),
+                    static_cast<unsigned long long>(changed), runs.size(), logged);
+        it = overlays_.upper_bound(start);
+    }
 }
 
 // La CPU vació su caché sobre estos rangos tras escribirlos: en la Switch la memoria pasa a tener sus bytes aunque la GPU

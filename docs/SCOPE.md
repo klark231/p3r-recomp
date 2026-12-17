@@ -106,3 +106,15 @@ Stages: vertex, pixel, geometry and compute are translated (NVN's stage numbers 
 shader is Unreal's WriteToSliceMainGS, which writes `gl_Layer` for the instanced draws that fill volume textures; the
 tonemapper's 32x32x32 colour grading LUT is one, and without it every slice landed in slice 0 (blown-out, crushed
 colours in the station).
+
+Unreal's own quality settings (runtime/src/nnsdk/ue_cvars.cpp): p3r.ini `ue_calidad` (1 balanced, 2 performance, 3
+extreme), `ue_resolucion` (r.ScreenPercentage, 25..99) and `ue_cvars` ("name=value, ...") are written into the game's
+console variables five times a second, both the game thread's and the render thread's copies. The variables' offsets
+in main are this update's (build d6c415c3..., v262144), found once with Polar's dm/tools/ue_cvar.py; another main gets
+nothing written. The presets follow Polar's measured ones (performance halved GPU time on the phone there).
+
+Overlays the CPU writes in part (executor.cpp, keep_cpu_writes_in_overlays): at the start of each submit, every overlay
+used in the last 8 submits keeps a copy of the game's bytes taken with its fingerprint (up to 8 MB each, 48 MB in all).
+When the fingerprint changes, only the 256-byte blocks the CPU changed are copied into the overlay; the GPU's data in
+the rest stays. P3R's GPU-scene lightmap buffer lost its compute-written scales to a CPU write elsewhere in the same
+range and the scenery went orange/white until the game re-uploaded it. <datos>/sin_mezclar_cpu: the whole overlay goes, as before.

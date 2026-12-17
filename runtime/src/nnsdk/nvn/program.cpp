@@ -1307,6 +1307,39 @@ void retry_pending_nvn2_code(uint64_t address, uint64_t size, const char* when) 
 }
 }  // namespace
 
+// A stage's code not where nvnProgramSetShaders says (0.18 logs: some vertex shaders' never turns up there, not even
+// later): the memory around it (64 KB before, 256 KB after) is searched for the code its control describes, at 0x100
+// steps; code another stage was given doesn't count. Logged with its offset either way, so the next logs say where it is.
+const std::vector<uint8_t>* find_nvn2_code_nearby(uint64_t address, uint32_t length, const void* control, int64_t* found_at) {
+    constexpr uint64_t kBefore = 0x10000, kAfter = 0x40000;
+    if (!length || address < kBefore) return nullptr;
+    std::vector<uint8_t> window(kBefore + kAfter + length);
+    // in pieces: a page that can't be read ends that side's search
+    size_t got_before = kBefore;  // where the readable part before the address starts in window
+    for (uint64_t at = kBefore; at > 0; at -= 0x1000) {
+        if (safe_copy(window.data() + at - 0x1000, reinterpret_cast<const void*>(address - kBefore + at - 0x1000), 0x1000) !=
+            0x1000)
+            break;
+        got_before = at - 0x1000;
+    }
+    const size_t after = safe_copy(window.data() + kBefore, reinterpret_cast<const void*>(address), kAfter + length);
+    const uint8_t* ctl = static_cast<const uint8_t*>(control);
+    for (int64_t off = -static_cast<int64_t>(kBefore); off < static_cast<int64_t>(kAfter); off += 0x100) {
+        if (!off) continue;
+        const size_t base = static_cast<size_t>(static_cast<int64_t>(kBefore) + off);
+        if (base < got_before || base + length > kBefore + after) {
+            if (off > 0) break;
+            continue;
+        }
+        if (!nvnshader::nvn2_code_matches(window.data() + base, length, ctl)) continue;
+        std::vector<uint8_t> code(window.begin() + base, window.begin() + base + length);
+        if (nvn2_kept_bytes(std::vector<uint8_t>(code), false)) continue;  // another stage's
+        *found_at = off;
+        return keep_nvn2_bytes(std::move(code));
+    }
+    return nullptr;
+}
+
 // Returns false when the stage is left pending (its memory held something else).
 bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stages, int k, uint64_t caller) {
     if (!stage.code || stage.code_size || !nvnshader::is_nvn2_control(stage.control) ||
@@ -1353,6 +1386,22 @@ bool keep_nvn2_code(nvn::ProgramStage& stage, int count, const ShaderData* stage
             stage.code = reinterpret_cast<uint64_t>(copy->data());
             stage.code_size = copy->size();
             return true;
+        }
+        int64_t found_at = 0;
+        if (const std::vector<uint8_t>* near = find_nvn2_code_nearby(stage.code, length, stage.control, &found_at)) {
+            static std::atomic<int> near_logged{0};
+            if (nvn::first_times(near_logged, 32))
+                NVN_LOG("NVN2: código de la etapa %d (control de etapa %u, %u bytes) encontrado a %+lld bytes de %#llx\n", k,
+                        static_cast<const uint8_t*>(stage.control)[0x56], length, static_cast<long long>(found_at),
+                        static_cast<unsigned long long>(stage.code));
+            stage.code = reinterpret_cast<uint64_t>(near->data());
+            stage.code_size = near->size();
+            return true;
+        } else {
+            static std::atomic<int> none_logged{0};
+            if (nvn::first_times(none_logged, 32))
+                NVN_LOG("NVN2: código de la etapa %d (%u bytes) tampoco está a -64 KB/+256 KB de %#llx\n", k, length,
+                        static_cast<unsigned long long>(stage.code));
         }
         static std::atomic<int> logged{0};
         if (nvn::first_times(logged, 24)) {

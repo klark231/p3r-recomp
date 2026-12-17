@@ -4060,6 +4060,18 @@ private:
     VkFormat rp_formats_[8] = {}, rp_depth_ = VK_FORMAT_UNDEFINED;  // los del pase empezado (clave de pipeline)
     // Frame trazado: el que sigue a la aparición de <datos>/trazar (se borra al verlo); ninguno si no.
     uint64_t trace_frame_ = UINT64_MAX;
+    // DEPURACIÓN (sonda de color): in the traced frame, after each render pass, a 32x18 grid of every RGBA16F colour
+    // target of 512 wide or more is copied back, and a few frames later the largest R, G and B of each are logged
+    // ("sonda color" lines): which pass puts a value where it shouldn't (P3R: red alone in the thousands in the scene
+    // colour of its night scenes). <datos>/sin_sonda_color turns it off.
+    struct ColorProbe {
+        std::string label;
+        std::vector<uint16_t> texels;  // 32x18 RGBA16F, filled when the submit completes (write_texel_readbacks)
+    };
+    std::vector<std::unique_ptr<ColorProbe>> color_probes_;
+    uint64_t color_probe_frame_ = 0;
+    void probe_pass_colors();
+    void report_color_probes();
     int traced_draws_ = 0;
     // Perfil: tiempo total en run() (incluye la espera a la GPU) y en las esperas a la GPU.
     uint64_t prof_run_us_ = 0, prof_gpu_wait_us_ = 0, prof_submits_ = 0, prof_draws_ = 0;
@@ -9448,6 +9460,76 @@ void Executor::end_render_pass() {
         full_barrier(pending_fragments_only_);
     }
     readback_1x1_targets();  // solo graba la copia: no toca los overlays (occl_flush va en lo más alto)
+    if (frame_ == trace_frame_) probe_pass_colors();
+}
+
+void Executor::probe_pass_colors() {
+    if (NVN_FLAG("sin_sonda_color") || color_probes_.size() >= 400) return;
+    constexpr uint32_t kCols = 32, kRows = 18;
+    const ProgramStage* ps = st_.stages[static_cast<int>(Stage::Fragment)];
+    bool barrier_done = false;
+    for (int k = 0; k < last_end_rt_.count && k < 8; k++) {
+        Texture* t = last_end_rt_.colors[k];
+        if (!t || !t->image || t->desc.format != 0x29 || t->desc.width < 512 || t->desc.samples > 1) continue;
+        const uint32_t w = scaled(t->desc.width, t->scale), h = scaled(t->desc.height, t->scale);
+        // the pass's area (the game's dynamic resolution draws into a corner of the target)
+        const uint32_t x0 = std::min<uint32_t>(static_cast<uint32_t>(std::max(rp_area_.offset.x, 0)), w - 1);
+        const uint32_t y0 = std::min<uint32_t>(static_cast<uint32_t>(std::max(rp_area_.offset.y, 0)), h - 1);
+        const uint32_t aw = std::max<uint32_t>(std::min<uint32_t>(rp_area_.extent.width, w - x0), 1);
+        const uint32_t ah = std::max<uint32_t>(std::min<uint32_t>(rp_area_.extent.height, h - y0), 1);
+        Staging::Alloc a = staging_->alloc(kCols * kRows * 8, 16);
+        if (!a.data) return;
+        std::vector<VkBufferImageCopy> regions(kCols * kRows);
+        for (uint32_t j = 0; j < kRows; j++)
+            for (uint32_t i = 0; i < kCols; i++) {
+                VkBufferImageCopy& r = regions[j * kCols + i];
+                r = {};
+                r.bufferOffset = a.offset + (j * kCols + i) * 8;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageOffset = {static_cast<int32_t>(x0 + (2 * i + 1) * aw / (2 * kCols)),
+                                 static_cast<int32_t>(y0 + (2 * j + 1) * ah / (2 * kRows)), 0};
+                r.imageExtent = {1, 1, 1};
+            }
+        if (!barrier_done) full_barrier(), barrier_done = true;
+        note_gpu_work();
+        vkCmdCopyImageToBuffer(cmd_, t->image, VK_IMAGE_LAYOUT_GENERAL, a.buffer, static_cast<uint32_t>(regions.size()),
+                               regions.data());
+        auto probe = std::make_unique<ColorProbe>();
+        probe->texels.assign(kCols * kRows * 4, 0x7e00);  // NaN until the copy arrives
+        char label[192];
+        snprintf(label, sizeof label, "pase %llu (cierra %s) rt%d %dx%d serial %llu, último ps %016llx",
+                 static_cast<unsigned long long>(diag_.passes), last_end_why_ ? last_end_why_ : "?", k, t->desc.width,
+                 t->desc.height, static_cast<unsigned long long>(t->serial),
+                 static_cast<unsigned long long>(ps ? ps->print : 0));
+        probe->label = label;
+        InFlight::TexelReadback tr{reinterpret_cast<uint8_t*>(probe->texels.data()), a.data, kCols * kRows * 8};
+        inflight_[cur_].texel_readbacks.push_back(tr);
+        color_probes_.push_back(std::move(probe));
+        color_probe_frame_ = frame_;
+    }
+    if (barrier_done) full_barrier();
+}
+
+void Executor::report_color_probes() {
+    if (color_probes_.empty() || frame_ < color_probe_frame_ + 4) return;
+    for (const auto& p : color_probes_) {
+        float mx[3] = {0, 0, 0};
+        int nan = 0, red = 0;
+        for (size_t i = 0; i + 3 < p->texels.size(); i += 4) {
+            for (int c = 0; c < 3; c++) {
+                const _Float16 hf = *reinterpret_cast<const _Float16*>(&p->texels[i + c]);
+                const float v = static_cast<float>(hf);
+                if (v != v || v > 65000.0f || v < -65000.0f) nan++;
+                else mx[c] = std::max(mx[c], v);
+            }
+            const float r = static_cast<float>(*reinterpret_cast<const _Float16*>(&p->texels[i]));
+            const float g = static_cast<float>(*reinterpret_cast<const _Float16*>(&p->texels[i + 1]));
+            if (r > 10.0f && r > 100.0f * std::max(g, 0.001f)) red++;
+        }
+        NVN_LOG("sonda color: %s: máx R %g G %g B %g; %d de 576 muestras rojo puro > 10, %d NaN/Inf\n", p->label.c_str(),
+                mx[0], mx[1], mx[2], red, nan);
+    }
+    color_probes_.clear();
 }
 
 void Executor::occl_end_pass() {
@@ -18651,6 +18733,7 @@ void Executor::warm_up() {
 }
 
 void Executor::profile_frame() {
+    report_color_probes();  // DEPURACIÓN (sonda de color)
     // DEPURACIÓN: <datos>/perfil_30 lo saca cada 30 frames (con el juego a pocos fps, 300 son minutos).
     const int period = NVN_FLAG("perfil_30") ? 30 : 300;
     if (frame_ % period) return;

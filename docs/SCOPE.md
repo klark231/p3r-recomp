@@ -118,3 +118,12 @@ used in the last 8 submits keeps a copy of the game's bytes taken with its finge
 When the fingerprint changes, only the 256-byte blocks the CPU changed are copied into the overlay; the GPU's data in
 the rest stays. P3R's GPU-scene lightmap buffer lost its compute-written scales to a CPU write elsewhere in the same
 range and the scenery went orange/white until the game re-uploaded it. <datos>/sin_mezclar_cpu: the whole overlay goes, as before.
+
+Two shaders the Ampere front end could not lower (tools/patches/eden-zzzzzzzzzzzz-nvn2-plop3-brx.patch). PLOP3.LUT with two
+outputs (pixel 076e15cee4e64027: P0 = P1 & P0 and P1 = P1 | P0 in one instruction): each output is lowered on its own
+from the predicates as they were (saved in R251, the new first output kept in R252 while the second is computed). A
+switch whose index is clamped with ISETP + SEL instead of IMNMX (pixel f1a82c9ee79f9cc2, "Failed to track indirect
+branch"): the bound is read from its MOV32I, or the table is measured when the bound comes from a constant buffer. The
+second one is Hookshot's (ZuanCrisp/Zelda-OOT-Port, the Ocarina of Time Switch 2 port to PC, GPL-3), which hit it in
+OoT's foliage programs. Of the 647 dumped programs (two dumps, with repeats) 587 now translate; the rest are dumps whose
+code does not match their stage or their control section.

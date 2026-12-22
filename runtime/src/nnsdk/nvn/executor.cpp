@@ -1565,18 +1565,22 @@ uint64_t record_sum(const PipelineRecord& r) {
 static void note_cube_write(const Texture& t, const TextureViewDesc& v, const char* how, const Texture* src,
                             uint64_t pixel_print, uint64_t frame) {
     static std::mutex m;
-    static std::set<std::tuple<const void*, const char*, const void*>> seen;
+    // (Each face and layer count once too: to see how Unreal draws its faces, one view per face or all six at once.)
+    static std::set<std::tuple<const void*, const char*, const void*, int>> seen;
     const int layer = (v.flags & kViewLayers) ? v.base_layer : 0, level = (v.flags & kViewLevels) ? v.base_level : 0;
+    const int count = (v.flags & kViewLayers) ? v.layers : -1;
     {
         std::lock_guard lock(m);
-        if (seen.size() >= 256 || !seen.insert({t.storage, how, src ? src->storage : nullptr}).second) return;
+        if (seen.size() >= 512 ||
+            !seen.insert({t.storage, how, src ? src->storage : nullptr, (layer & 0xff) | (count & 0xff) << 8 | level << 16}).second)
+            return;
     }
     const uint8_t* ts = t.desc.swizzle;
-    NVN_LOG("cubo escrito (%s) en el frame %llu: %dx%d formato 0x%x niveles %d storage %p swizzle %d%d%d%d | vista capa %d "
+    NVN_LOG("cubo escrito (%s) en el frame %llu: %dx%d formato 0x%x niveles %d storage %p swizzle %d%d%d%d | vista capa %d (%d) "
             "nivel %d formato 0x%x flags 0x%x swizzle %d%d%d%d | pixel %016llx | origen %s %dx%dx%d target %d formato 0x%x "
             "swizzle %d%d%d%d\n",
             how, static_cast<unsigned long long>(frame), t.desc.width, t.desc.height, t.desc.format, t.desc.levels,
-            static_cast<const void*>(t.storage), ts[0], ts[1], ts[2], ts[3], layer, level, v.format, v.flags, v.swizzle[0],
+            static_cast<const void*>(t.storage), ts[0], ts[1], ts[2], ts[3], layer, count, level, v.format, v.flags, v.swizzle[0],
             v.swizzle[1], v.swizzle[2], v.swizzle[3], static_cast<unsigned long long>(pixel_print), src ? "textura" : "-",
             src ? src->desc.width : 0, src ? src->desc.height : 0, src ? src->desc.depth : 0, src ? src->desc.target : 0,
             src ? src->desc.format : 0, src ? src->desc.swizzle[0] : 0, src ? src->desc.swizzle[1] : 0,
@@ -18389,10 +18393,13 @@ bool write_file_paced(const std::string& path, const uint8_t* data, size_t size)
 }  // namespace
 
 // La cabecera se comprueba antes de dársela al driver (un fichero de otro driver o roto se descarta).
+// <data>/no_driver_cache (at start): the driver's cache isn't read, every pipeline is compiled again (to tell a broken
+// pipelines.bin from a broken spirv.bin when shaders only go wrong on the second start).
 void Executor::load_pipeline_cache() {
     VkContext* c = vk();
     std::vector<uint8_t> data;
-    if (FILE* f = fopen(pipeline_cache_path().c_str(), "rb")) {
+    static const bool skip = NVN_FLAG("no_driver_cache");
+    if (FILE* f = skip ? nullptr : fopen(pipeline_cache_path().c_str(), "rb")) {
         fseek(f, 0, SEEK_END);
         long size = ftell(f);
         fseek(f, 0, SEEK_SET);

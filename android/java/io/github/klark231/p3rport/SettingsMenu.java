@@ -915,6 +915,12 @@ final class SettingsMenu {
                         + "areas and effects stutter less. Off: a faster start, more hitches the first time. Takes effect on "
                         + "the next start.", "启动时预先构建游戏以前使用过的管线（数据文件夹中的着色器缓存），减少新区域和特效的卡顿。关闭：启动更快，但首次出现时卡顿更多。下次启动生效。"),
                 "sin_precalentado", true);
+        flag(tr("Driver shader cache", "驱动着色器缓存"),
+                tr("Reuses the GPU driver's compiled shaders (pipelines.bin) from the last start. Off: everything is "
+                        + "compiled again each start (longer loading). Turn it off if shaders look broken only after a "
+                        + "restart. Takes effect on the next start.",
+                        "重复使用上次启动时 GPU 驱动编译好的着色器（pipelines.bin）。关闭：每次启动重新编译（加载更久）。若重启后着色器才出错，请关闭此项。下次启动生效。"),
+                "no_driver_cache", true);
         flag(tr("Background pipeline building", "后台构建管线"),
                 tr("New pipelines are built on other cores while the game goes on: a short pop-in instead of a hitch. Off: "
                         + "the game waits for each one. Takes effect on the next start.", "新管线在其他核心上构建，游戏继续运行：以短暂的延迟显示代替卡顿。关闭：游戏等待每个管线构建完成。下次启动生效。"),
@@ -2404,7 +2410,7 @@ final class SettingsMenu {
         "60fps", "fps_20", "fps_25", "fps_40", "fps_45", "sin_fsr", "af_4x", "sin_af", "no_hud_frametime", "no_hud_cpu",
         "no_hud_gpu", "no_hud_ram", "no_hud_heat", "no_hud_shaders", "lsfg", "lsfg_flujo_50", "lsfg_flujo_100", "lsfg_media",
         "lsfg_guarda", "sin_sombras", "sin_sombras_dinamicas", "sombras_media", "sombras_baja", "texturas_media", "texturas_baja", "resolution_240", "resolution_360", "resolution_432", "resolution_480",
-        "resolution_576", "resolution_648", "resolution_720", "sin_precalentado", "sin_pipelines_async", "pipeline_threads_1", "pipeline_threads_2",
+        "resolution_576", "resolution_648", "resolution_720", "sin_precalentado", "no_driver_cache", "sin_pipelines_async", "pipeline_threads_1", "pipeline_threads_2",
         "pipeline_threads_3", "pipeline_threads_6", "async_present", "gpu_unswizzle", "no_shader_record", "no_shader_warmup",
         "migas", "capture_button", "capture_button_on", "fg_builtin", "fg_target_60", "fg_target_90", "fg_target_120", "sombras_minima", "sombras_dos_cascadas", "sombras_una_cascada", "sombras_lejanas_alternas", "no_quad_derivatives", "no_return_mali", "sin_area", "sin_store_ops", "sin_clear_diferido", "sin_shuffle_qualcomm", "sin_return_qualcomm", "sin_spirv_opt", "sin_entradas_enteras", "short_subgroups", "no_robust", "perf_stats", "sin_prepase", "mali_subgroups", "robusto", "aspect_stretch", "hud_stretch", "hud_spread", "no_bc_astc", "bc_on_cpu", "sync_astc", "astc_cache_in_data_folder", "barreras_justas", "barrier_bits", "sin_aplazar_graficos", "no_adpf", "low_memory", "memory_saver", "memory_saver_balanced", "memory_saver_strong", "shader_warmup_fast", "sin_bindless_arrays",
         "sin_afinidad", "video_hw", "registro", "botones_xbox",

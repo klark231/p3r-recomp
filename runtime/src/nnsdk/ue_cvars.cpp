@@ -1,6 +1,6 @@
 // Unreal's own quality settings, written into the game: p3r.ini ue_calidad (1 balanced, 2 performance, 3 extreme),
-// ue_resolucion (the 3D scene's render percentage, 25..100, over the preset's) and ue_cvars ("name=value, ..." over
-// both). The game draws less instead of the port shrinking what it draws: a lower r.ScreenPercentage renders the scene,
+// ue_resolucion (the 3D scene's render percentage, 25..100, over the preset's), ue_salida (the output size before the
+// UI, a percent of the window) and ue_cvars ("name=value, ..." over all of them). The game draws less instead of the port shrinking what it draws: a lower r.ScreenPercentage renders the scene,
 // its lighting and its post-processing at that size and upscales once at the end; the shadow, ambient occlusion,
 // reflection, bloom and depth-of-field variables drop whole passes. Polar's Android port of this game measured its
 // performance preset at about half the GPU time per frame (GPU busy ~89 ms -> 34-45 ms in the same scenes).
@@ -254,10 +254,16 @@ std::vector<Setting> settings_from(const nnsdk::ini::Values& values) {
     const int level = atoi(get("ue_calidad").c_str());
     if (level >= 1 && level <= 3) preset(out, level);
     const int percent = atoi(get("ue_resolucion").c_str());
-    if (percent >= 25 && percent < 100) {
+    if (percent >= 25 && percent <= 100) {
         set(out, "r.DynamicRes.OperationMode", 0, "ue_resolucion");
         set(out, "r.ScreenPercentage", percent, "ue_resolucion");
     }
+    // ue_salida: the size the scene is upscaled to before the UI (r.SecondaryScreenPercentage.GameViewport, a percent of
+    // the window: 83 is 900p of 1080p, 67 720p, 50 540p). The temporal AA's output and the post-processing after it run at
+    // that size; the UI is drawn at the window's. 100: the window's, over a preset that lowered it.
+    const int output = atoi(get("ue_salida").c_str());
+    if (output >= 25 && output <= 100)
+        set(out, "r.SecondaryScreenPercentage.GameViewport", output == 83 ? 83.33 : output == 67 ? 66.67 : output, "ue_salida");
     const std::string list = get("ue_cvars");  // name=value, name=value (',' or ';')
     size_t p = 0;
     while (p < list.size()) {

@@ -502,12 +502,15 @@ final class SettingsMenu {
                         if (levels[i].equals(v == null ? null : v.trim())) return i;
                     return 0;
                 }, v -> ini.set("ue_calidad", levels[v]));
-        final int[] percents = {100, 90, 80, 75, 67, 60, 50};
+        final int[] percents = {0, 100, 90, 80, 75, 67, 60, 50, 40, 33};
         choice(tr("Render resolution", "渲染分辨率"),
                 tr("The 3D scene's size inside the game (lighting and post-processing included), upscaled once at the "
-                        + "end. Over the preset's. Applies within a second.",
-                        "游戏内 3D 场景的渲染尺寸（含光照与后期），最后统一放大。优先于预设。约一秒内生效。"),
-                new String[] {tr("Preset's / game's", "按预设/游戏"), "90 %", "80 %", "75 %", "67 %", "60 %", "50 %"},
+                        + "end. The game's own setting changes it with the GPU load (dynamic resolution, often 65 % on a "
+                        + "phone); any value here fixes it. Over the preset's. Applies within a second.",
+                        "游戏内 3D 场景的渲染尺寸（含光照与后期），最后统一放大。游戏默认会随 GPU 负载动态调整（手机上常为 65%）；"
+                        + "选择任一数值即固定。优先于预设。约一秒内生效。"),
+                new String[] {tr("Preset's / game's", "按预设/游戏"), "100 %", "90 %", "80 %", "75 %", "67 %", "60 %", "50 %",
+                        "40 %", "33 %"},
                 () -> {
                     String v = ini.get("ue_resolucion");
                     try {
@@ -518,6 +521,21 @@ final class SettingsMenu {
                     }
                     return 0;
                 }, v -> ini.set("ue_resolucion", v == 0 ? null : Integer.toString(percents[v])));
+        final String[] outputs = {null, "100", "83", "67", "50"};
+        choice(tr("Output resolution", "输出分辨率"),
+                tr("The size of the picture after the 3D scene is upscaled, before the menus and text are drawn on it "
+                        + "(r.SecondaryScreenPercentage): the anti-aliasing and the last post-processing passes run at "
+                        + "this size, and the menus stay sharp at 1080p. Lower is lighter on the GPU but softer. Applies "
+                        + "within a second.",
+                        "3D 场景放大后、绘制菜单和文字之前的画面尺寸（r.SecondaryScreenPercentage）：抗锯齿和最后的后期处理以此尺寸运行，"
+                        + "菜单和文字仍保持 1080p 清晰。越低 GPU 负担越轻，但画面越柔和。约一秒内生效。"),
+                new String[] {tr("Preset's / game's", "按预设/游戏"), "1080p", "900p", "720p", "540p"},
+                () -> {
+                    String v = ini.get("ue_salida");
+                    for (int i = 1; i < outputs.length; i++)
+                        if (outputs[i].equals(v == null ? null : v.trim())) return i;
+                    return 0;
+                }, v -> ini.set("ue_salida", outputs[v]));
 
         header(tr("Shadows", "阴影"));
         flag(tr("Shadows", "阴影"),

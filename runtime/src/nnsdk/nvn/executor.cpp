@@ -3944,6 +3944,9 @@ private:
     bool gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host = nullptr);
     uint64_t submit_index_ = 0;  // envíos ejecutados: la caché de vértices revisa una vez por envío
     std::vector<Texture*> frame_targets_, frame_uploads_;  // para los volcados de depuración
+    // DEBUG (trace): the 3D textures the traced frame's draws sample (P3R's ambient lighting reads a set of them that
+    // compute shaders fill: brick atlases of 255x5xN and a 16x16xN index). dump_frame saves each as f<frame>_vol<k>.
+    std::vector<const Texture*> frame_volumes_;
     void dump(Texture& t, const std::string& name, uint32_t layer = 0, int forced_mip = -1);
     // DEPURACIÓN (<datos>/revisar_astc): tras subir una ASTC, cada mip (hasta 6) pasa a RGBA8 en la GPU y se cuentan los
     // píxeles exactamente magenta (el color de error de un bloque ASTC inválido): datos mal desentrelazados.
@@ -14192,6 +14195,9 @@ void Executor::draw(const cmd::Draw& in) {
             // sobre la misma memoria (storage igual), que en Vulkan sería otra imagen.
             if (frame_ == trace_frame_) {
                 const Texture* t = b.tex;
+                if (t && t->desc.target == kTarget3D && frame_volumes_.size() < 24 &&
+                    std::find(frame_volumes_.begin(), frame_volumes_.end(), t) == frame_volumes_.end())
+                    frame_volumes_.push_back(t);
                 // El puntero al final: los adjuntos de la traza van por puntero y esto por serial (¿es la misma textura?).
                 NVN_LOG("F   %s %s c%u[0x%x] -> %s storage %p %dx%d t%d formato 0x%x ds %d (vista 0x%x ds %d) serial %llu %s "
                         "(%p)\n",
@@ -17904,11 +17910,16 @@ void Executor::dump_integer(Texture& t, const std::string& name) {
 // (sondas 64x32x384, rejilla 32x80x32, cubemap 256²) para mirarlos fuera.
 void Executor::dump_volume(Texture& t, const std::string& name) {
     const FormatInfo* f = format_info(t.desc.format);
-    if (!t.image || !f || f->bytes != 4 || f->block != 1 || !(t.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
+    if (!t.image || !f || (f->bytes != 4 && f->bytes != 1) || f->block != 1 || !(t.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        NVN_LOG("volcado %s: %dx%dx%d formato 0x%x sin volcar (solo 1 o 4 bytes por texel)\n", name.c_str(), t.desc.width,
+                t.desc.height, t.desc.depth, t.desc.format);
+        return;
+    }
+    const uint32_t bpp = f->bytes;
     const uint32_t w = std::max(t.desc.width, 1), h = std::max(t.desc.height, 1);
     const bool volume = t.desc.target == kTarget3D;
     const uint32_t d = volume ? std::max(t.desc.depth, 1) : 1, layers = volume ? 1 : std::max(t.layers, 1u);
-    const VkDeviceSize bytes = VkDeviceSize{w} * h * d * layers * 4;
+    const VkDeviceSize bytes = VkDeviceSize{w} * h * d * layers * bpp;
     if (bytes > kStagingChunk) return;
     begin();
     flush_clears(&t);
@@ -17931,7 +17942,60 @@ void Executor::dump_volume(Texture& t, const std::string& name) {
         fwrite(src, 1, bytes, out);
         fclose(out);
     }
-    NVN_LOG("volcado %s: %ux%ux%u formato %s (nivel 0 entero)\n", name.c_str(), w, h, d * layers, f->name);
+    // A picture too (.ppm, the slices side by side, wrapping after 4096 texels; .ppm of the alpha apart): RGBA8 and
+    // RGBA8UI as their bytes, R11G11B10F through the same curve as the 2D captures (x / (1 + x)). Other formats: .raw only.
+    const VkFormat vf = t.vk_format;
+    const bool bytes8 = vf == VK_FORMAT_R8G8B8A8_UNORM || vf == VK_FORMAT_R8G8B8A8_UINT || vf == VK_FORMAT_R8G8B8A8_SRGB ||
+                        vf == VK_FORMAT_B8G8R8A8_UNORM;
+    const bool r11 = vf == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    const bool gray = bpp == 1;
+    const uint32_t slices = d * layers;
+    if ((bytes8 || r11 || gray) && size_t{w} * slices <= (size_t{1} << 20)) {
+        const uint32_t per_row = std::max(1u, std::min(slices, 4096u / std::max(w, 1u)));
+        const uint32_t pw = w * per_row, ph = h * ((slices + per_row - 1) / per_row);
+        std::vector<uint8_t> rgb(size_t{pw} * ph * 3, 0), alpha(size_t{pw} * ph, 0);
+        auto f11 = [](uint32_t m, uint32_t e, int mbits) -> float {  // small unsigned float to float
+            if (!e) return std::ldexp(static_cast<float>(m), -14 - mbits);
+            if (e == 31) return 65504.0f;
+            return std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1 << mbits), static_cast<int>(e) - 15);
+        };
+        auto tone = [](float x) { return static_cast<uint8_t>(std::lround(255.0f * (x / (1.0f + x)))); };
+        for (uint32_t s = 0; s < slices; s++)
+            for (uint32_t y = 0; y < h; y++)
+                for (uint32_t x = 0; x < w; x++) {
+                    const uint8_t* p = src + ((size_t{s} * h + y) * w + x) * bpp;
+                    const size_t o = size_t{(s / per_row) * h + y} * pw + (s % per_row) * w + x;
+                    if (gray) {
+                        rgb[o * 3] = rgb[o * 3 + 1] = rgb[o * 3 + 2] = p[0];
+                        alpha[o] = 255;
+                    } else if (bytes8) {
+                        const bool bgr = vf == VK_FORMAT_B8G8R8A8_UNORM;
+                        rgb[o * 3] = p[bgr ? 2 : 0], rgb[o * 3 + 1] = p[1], rgb[o * 3 + 2] = p[bgr ? 0 : 2];
+                        alpha[o] = p[3];
+                    } else {
+                        uint32_t v;
+                        memcpy(&v, p, 4);
+                        rgb[o * 3] = tone(f11(v & 0x3f, (v >> 6) & 0x1f, 6));
+                        rgb[o * 3 + 1] = tone(f11((v >> 11) & 0x3f, (v >> 17) & 0x1f, 6));
+                        rgb[o * 3 + 2] = tone(f11((v >> 22) & 0x1f, (v >> 27) & 0x1f, 5));
+                        alpha[o] = 255;
+                    }
+                }
+        if (FILE* out = fopen((dir + "/" + name + ".ppm").c_str(), "wb")) {
+            fprintf(out, "P6 %u %u 255\n", pw, ph);
+            fwrite(rgb.data(), 1, rgb.size(), out);
+            fclose(out);
+        }
+        if (bytes8)
+            if (FILE* out = fopen((dir + "/" + name + "_a.pgm").c_str(), "wb")) {
+                fprintf(out, "P5 %u %u 255\n", pw, ph);
+                fwrite(alpha.data(), 1, alpha.size(), out);
+                fclose(out);
+            }
+    }
+    NVN_LOG("volcado %s: %ux%ux%u formato %s (nivel 0 entero; textura %p storage %p serial %llu, %s)\n", name.c_str(), w, h,
+            d * layers, f->name, static_cast<const void*>(&t), static_cast<const void*>(t.storage),
+            static_cast<unsigned long long>(t.serial), t.gpu_written ? "escrita por la GPU" : "de la CPU");
 }
 
 void Executor::check_astc(Texture& t) {
@@ -19345,6 +19409,8 @@ void Executor::dump_frame(Texture* presented) {
         const char* light = NVN_FLAG("traza_completa") ? nullptr : getenv("NIER_TRAZA_LIGERA");
         for (size_t k = 0; k < frame_targets_.size() && k < 32 && (full_trace_ || !(light && *light)); k++)
             dump(*frame_targets_[k], "f" + f + "_rt" + std::to_string(k));
+        for (size_t k = 0; k < frame_volumes_.size() && (full_trace_ || !(light && *light)); k++)
+            dump_volume(const_cast<Texture&>(*frame_volumes_[k]), "f" + f + "_vol" + std::to_string(k));
     }
     if (const int asked = g_trace_request.exchange(0, std::memory_order_relaxed)) {  // request_trace (detector)
         full_trace_ = asked == 2;
@@ -19425,6 +19491,7 @@ void Executor::dump_frame(Texture* presented) {
     if (log_state_ && frame_ % 30 == 0 && !small_state_.empty()) log_small_state("cada 30 frames");
     frame_targets_.clear();
     frame_uploads_.clear();
+    frame_volumes_.clear();
     if (frame_ % 300 == 0)  // los args de frames viejos ya no sirven
         for (auto it = culled_draws_.begin(); it != culled_draws_.end();)
             it = frame_ - it->second.frame > 2 ? culled_draws_.erase(it) : std::next(it);

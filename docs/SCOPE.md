@@ -108,7 +108,7 @@ tonemapper's 32x32x32 colour grading LUT is one, and without it every slice land
 colours in the station).
 
 Unreal's own quality settings (runtime/src/nnsdk/ue_cvars.cpp): p3r.ini `ue_calidad` (1 balanced, 2 performance, 3
-extreme), `ue_resolucion` (r.ScreenPercentage, 25..99) and `ue_cvars` ("name=value, ...") are written into the game's
+extreme), `ue_resolucion` (r.ScreenPercentage, 25..100, dynamic resolution off), `ue_salida` (r.SecondaryScreenPercentage.GameViewport: the size the scene is upscaled to before the UI, 100/83/67/50 for 1080p/900p/720p/540p) and `ue_cvars` ("name=value, ...") are written into the game's
 console variables five times a second, both the game thread's and the render thread's copies. The variables' offsets
 in main are this update's (build d6c415c3..., v262144), found once with Polar's dm/tools/ue_cvar.py; another main gets
 nothing written. The presets follow Polar's measured ones (performance halved GPU time on the phone there).
@@ -127,3 +127,9 @@ branch"): the bound is read from its MOV32I, or the table is measured when the b
 second one is Hookshot's (ZuanCrisp/Zelda-OOT-Port, the Ocarina of Time Switch 2 port to PC, GPL-3), which hit it in
 OoT's foliage programs. Of the 647 dumped programs (two dumps, with repeats) 587 now translate; the rest are dumps whose
 code does not match their stage or their control section.
+
+Frame captures (Settings → Debug → Bug report) also save the 3D textures the traced frame samples, as f<frame>_vol<k>:
+the level 0 in .raw (a header of width, height, slices and VkFormat, then the texels) and, for RGBA8, RGBA8UI,
+R11G11B10F and R8, a .ppm with the slices side by side. The scenery's ambient lighting is drawn from such a set (brick
+atlases of 255x5xN in RGBA8, R11G11B10F and R8, with a 16x16xN RGBA8UI index), which compute shaders fill; the green,
+overbright scenes of the 0.22 report start there or in the base pass that reads them.

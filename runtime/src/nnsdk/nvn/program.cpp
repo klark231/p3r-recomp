@@ -493,11 +493,14 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         // <data>/no_mali_trig, <data>/no_mali_finite at translation: as before. In the cache key: a new set of translations.
         const bool arm = c->props.vendorID == 0x13B5 && !panvk;
         options.precise_trig = (arm || NVN_FLAG("precise_trig")) && !NVN_FLAG("no_mali_trig");
-        options.finite_colors = (arm || NVN_FLAG("finite_colors")) && !NVN_FLAG("no_mali_finite");
+        // Finite colours on every GPU in Persona 3 Reload: NaN or Inf pixels in its HDR scene (the Adreno too) went through the
+        // bloom and the temporal AA into a white screen, gone with the extreme preset (no bloom, no temporal AA).
+        // <data>/no_finite_colors (or the old no_mali_finite) at translation: as before (Mali only).
+        options.finite_colors = !NVN_FLAG("no_finite_colors") && !NVN_FLAG("no_mali_finite");
         static bool trig_logged = false;
         if (!trig_logged && (options.precise_trig || options.finite_colors)) {
             trig_logged = true;
-            NVN_LOG("Mali: sin/cos with their angles brought into range%s, pixel colours kept finite%s\n",
+            NVN_LOG("shaders: sin/cos with their angles brought into range%s, pixel colours kept finite%s\n",
                     options.precise_trig ? "" : " (off)", options.finite_colors ? "" : " (off)");
         }
         // <datos>/sin_no_uniforme al traducir: sin la decoración NonUniform (si el driver se lleva mal con ella).

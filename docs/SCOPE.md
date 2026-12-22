@@ -133,3 +133,9 @@ the level 0 in .raw (a header of width, height, slices and VkFormat, then the te
 R11G11B10F and R8, a .ppm with the slices side by side. The scenery's ambient lighting is drawn from such a set (brick
 atlases of 255x5xN in RGBA8, R11G11B10F and R8, with a 16x16xN RGBA8UI index), which compute shaders fill; the green,
 overbright scenes of the 0.22 report start there or in the base pass that reads them.
+
+Pixel colours kept finite on every GPU (nvnshader::Options::finite_colors, before only on Mali): a pixel shader's NaN
+and +-Inf outputs become 0 and the rest is clamped to 65504. With the extreme preset (no bloom, no temporal AA, no eye
+adaptation) the white wash over the strip mall went away, which points at a few bad pixels spread by those passes.
+<data>/no_finite_colors at translation: as before. Unreal variables a preset stops setting get the game's own value back
+(ue_cvars.cpp keeps it from before its first write); before, the extreme preset's 40 extra variables stayed until a restart.

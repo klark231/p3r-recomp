@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
     }
     // Como en la Flip: arrays bindless al set 1 y NonUniform (el Adreno 650 lo tiene). SIN_BINDLESS=1 / SIN_NONUNIFORM=1:
     // como antes / sin la decoración.
+    options.finite_colors = getenv("FINITOS") != nullptr;  // FINITOS=1: pixel colours kept finite (as on the phone)
+    options.precise_trig = getenv("TRIG") != nullptr;
     options.bindless_arrays = !getenv("SIN_BINDLESS");
     options.nonuniform_indexing = !getenv("SIN_NONUNIFORM");
     // CON_BARRERA=1: deja las barreras de grupo dentro de ifs y bucles, como program.cpp con las huellas de

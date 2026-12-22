@@ -28,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "nnsdk/host.h"
@@ -293,6 +294,35 @@ bool write_mem(uint64_t address, const void* in, size_t n) {
     return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 
+// The game's own value of each variable, from before the first write here (game thread copy, render thread copy), so a
+// variable dropped from the settings (the extreme preset's 40 that the others don't set) gets it back.
+struct Original {
+    uint32_t bits[2];
+    bool have[2];
+};
+std::unordered_map<const Variable*, Original> g_originals;
+
+// Where a variable's copies are (1 for a ref, 2 for a console variable), 0 if not created yet.
+int variable_copies(uint64_t main, const Variable* v, uint64_t* value) {
+    if (v->ref) {
+        *value = main + v->offset;
+        return 1;
+    }
+    if (!read_mem(main + v->offset + 0x10, value, 8) || !*value) return 0;
+    return 2;
+}
+
+void restore(uint64_t main, const Variable* v) {
+    const auto it = g_originals.find(v);
+    if (it == g_originals.end()) return;
+    uint64_t value = 0;
+    const int copies = variable_copies(main, v, &value);
+    for (int c = 0; c < copies; c++)
+        if (it->second.have[c]) write_mem(value + 4ull * c, &it->second.bits[c], 4);
+    printf("[ue] %s: vuelve el valor del juego\n", v->name);
+    g_originals.erase(it);
+}
+
 void apply(uint64_t main, std::vector<Setting>& settings) {
     for (Setting& s : settings) {
         uint64_t value = 0;
@@ -307,6 +337,8 @@ void apply(uint64_t main, std::vector<Setting>& settings) {
             const uint64_t at = value + 4ull * c;
             uint32_t now = 0;
             if (!read_mem(at, &now, 4) || now == s.bits) continue;
+            Original& o = g_originals[s.var];  // the game's value, the first time only
+            if (!o.have[c]) o.bits[c] = now, o.have[c] = true;
             if (!write_mem(at, &s.bits, 4)) continue;
             if (s.logged < 4) {
                 s.logged++;
@@ -335,9 +367,14 @@ void cvar_thread() {
         const long long stamp = nnsdk::ini::stamp();
         if (stamp != seen) {
             seen = stamp;
-            // A variable dropped from the settings keeps the value written last until the game sets it again (a level
-            // load or its own options); a restart gives back all of the game's own.
-            settings = settings_from(nnsdk::ini::read());
+            // A variable dropped from the settings gets the game's own value back (from before the first write here).
+            std::vector<Setting> next = settings_from(nnsdk::ini::read());
+            for (const Setting& old : settings) {
+                bool kept = false;
+                for (const Setting& s : next) kept = kept || s.var == old.var;
+                if (!kept) restore(main, old.var);
+            }
+            settings = std::move(next);
             if (!settings.empty()) printf("[ue] %zu variables de Unreal fijadas\n", settings.size());
         }
         if (!settings.empty()) apply(main, settings);

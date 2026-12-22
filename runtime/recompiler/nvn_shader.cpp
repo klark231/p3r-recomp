@@ -1231,9 +1231,13 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
                     } else if (options.finite_colors && out.stage == Stage::Fragment &&
                                op == Shader::IR::Opcode::SetFragColor) {
                         Shader::IR::IREmitter ir{*block, Shader::IR::Block::InstructionList::s_iterator_to(inst)};
+                        // NaN and +-Inf as 0 (one such pixel, blurred by the bloom and carried by the temporal AA's
+                        // history, washes the whole screen white: Persona 3 Reload's strip mall), the rest no bigger than
+                        // 65504 (the most an RGBA16F target holds).
                         const Shader::IR::F32 v{inst.Arg(2)};
                         const Shader::IR::F32 clamped{ir.FPClamp(v, ir.Imm32(-65504.0f), ir.Imm32(65504.0f))};
-                        inst.SetArg(2, ir.Select(ir.FPIsNan(v), ir.Imm32(0.0f), clamped));
+                        const Shader::IR::U1 bad{ir.LogicalOr(ir.FPIsNan(v), ir.FPGreaterThan(ir.FPAbs(v), ir.Imm32(3.0e38f)))};
+                        inst.SetArg(2, ir.Select(bad, ir.Imm32(0.0f), clamped));
                     }
                 }
         }

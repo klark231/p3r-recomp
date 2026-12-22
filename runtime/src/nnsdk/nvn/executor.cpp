@@ -3368,6 +3368,9 @@ private:
         uint64_t epoch_ = 1, invalidations_ = 0;
     };
     CopiedTable copied_;
+    // texel_as_float32's widened copies, by address, size and format (emptied with copied_).
+    std::unordered_map<uint64_t, std::pair<VkBuffer, VkDeviceSize>> widened_texels_;
+    VkBufferView texel_as_float32(Stage s, const Resource& r, uint64_t address, uint64_t size, VkFormat format);
     // Sets 0 de gráficos ya escritos en este envío de Vulkan, por contenido: un draw con el mismo layout y lo mismo enlazado
     // (buffers y tamaños, vistas y samplers: lo que guarda Layout::memo_key; los desplazamientos van en el bind) reutiliza
     // el set aunque no sea el del draw anterior con ese layout: cascadas de sombras, el pre-pase y el pase de color con el
@@ -4547,7 +4550,7 @@ void Executor::begin() {
         vkDestroyDescriptorPool(vk()->device, f.pools.back(), nullptr);
         f.pools.pop_back();
     }
-    copied_.clear(), host_index_memo_.clear();
+    copied_.clear(), host_index_memo_.clear(), widened_texels_.clear();
     for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(vk()->device, p, 0);
     f.pool = 0;
     // Sus sets guardados siguen (KeptSets), sin los que nombran algo destruido desde su último uso; caducados, llenos o con
@@ -6585,7 +6588,7 @@ void Executor::apply(const Command& c) {
                         it = overlap ? erase_overlay(it) : std::next(it);
                     }
                 }
-                copied_.clear(), host_index_memo_.clear();
+                copied_.clear(), host_index_memo_.clear(), widened_texels_.clear();
                 drop_bindless(v.address, v.size);
             } else if constexpr (std::is_same_v<T, cmd::UpdateBuffer>) {
                 // UpdateUniformBuffer (las constantes de cada draw en MH Rise): como ClearBuffer, se escribe la memoria
@@ -6631,7 +6634,7 @@ void Executor::apply(const Command& c) {
                 // Si el origen lo escribió la GPU (overlay), la copia se hace en la GPU: p. ej. NieR copia el número
                 // de balas que cuenta un compute al instanceCount de un draw indirecto.
                 if (copy_from_overlay(v.src, v.dst, v.size)) {
-                    copied_.clear(), host_index_memo_.clear();
+                    copied_.clear(), host_index_memo_.clear(), widened_texels_.clear();
                     drop_bindless(v.dst, v.size);
                     return;
                 }
@@ -6659,7 +6662,7 @@ void Executor::apply(const Command& c) {
                         it = overlap ? erase_overlay(it) : std::next(it);
                     }
                 }
-                copied_.clear(), host_index_memo_.clear();
+                copied_.clear(), host_index_memo_.clear(), widened_texels_.clear();
                 drop_bindless(v.dst, v.size);
             } else if constexpr (std::is_same_v<T, cmd::CopyTexture>) {
                 copy_texture(v);
@@ -12255,6 +12258,13 @@ VkBufferView Executor::texel_binding(Stage s, const ProgramStage& ps, const Reso
                 default: break;
             }
         }
+        if (r.is_integer && !unsigned_color_format(format)) {
+            // Declared integer over a half-float or normalized buffer: the GPU's texel fetch gives 32-bit floats from
+            // it, which the shader then takes as bits. Same here: the texels widened to 32-bit floats on the copy and
+            // viewed as 32-bit unsigned (texel_as_float32). P3R's vertex shaders after a load (format 76, R16_SFLOAT)
+            // read the half bits, or nothing defined, and threw vertices across the screen.
+            if (const VkBufferView v = texel_as_float32(s, r, address, size, bound); v != VK_NULL_HANDLE) return v;
+        }
         if (r.is_integer != unsigned_color_format(format)) {
             static int logged = 0;
             if (nvn::first_times(logged, 12))
@@ -12303,6 +12313,89 @@ VkBufferView Executor::texel_binding(Stage s, const ProgramStage& ps, const Reso
     prof_copied_bytes_ += size;
     copied_.insert(address, size, a.buffer, a.offset);
     return texel_view_at(a.buffer, format, a.offset, size);
+}
+
+// A texel buffer of half floats or normalized integers that the shader declares unsigned (it uses what it reads as
+// bits): as the GPU's texel fetch, each component as a 32-bit float, the copy widened and viewed as R32..._UINT. Only
+// from the game's memory (an overlay the GPU wrote is left as it was). VK_NULL_HANDLE: not one of these formats.
+VkBufferView Executor::texel_as_float32(Stage s, const Resource& r, uint64_t address, uint64_t size, VkFormat format) {
+    static const bool off = NVN_FLAG("sin_texel_float32");
+    if (off) return VK_NULL_HANDLE;
+    enum Kind { Half, Unorm8, Snorm8, Unorm16, Snorm16 } kind;
+    uint32_t comps = 0;
+    switch (format) {
+        case VK_FORMAT_R16_SFLOAT: kind = Half, comps = 1; break;
+        case VK_FORMAT_R16G16_SFLOAT: kind = Half, comps = 2; break;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: kind = Half, comps = 4; break;
+        case VK_FORMAT_R8_UNORM: kind = Unorm8, comps = 1; break;
+        case VK_FORMAT_R8G8_UNORM: kind = Unorm8, comps = 2; break;
+        case VK_FORMAT_R8G8B8A8_UNORM: kind = Unorm8, comps = 4; break;
+        case VK_FORMAT_R8_SNORM: kind = Snorm8, comps = 1; break;
+        case VK_FORMAT_R8G8_SNORM: kind = Snorm8, comps = 2; break;
+        case VK_FORMAT_R8G8B8A8_SNORM: kind = Snorm8, comps = 4; break;
+        case VK_FORMAT_R16_UNORM: kind = Unorm16, comps = 1; break;
+        case VK_FORMAT_R16G16_UNORM: kind = Unorm16, comps = 2; break;
+        case VK_FORMAT_R16G16B16A16_UNORM: kind = Unorm16, comps = 4; break;
+        case VK_FORMAT_R16_SNORM: kind = Snorm16, comps = 1; break;
+        case VK_FORMAT_R16G16_SNORM: kind = Snorm16, comps = 2; break;
+        case VK_FORMAT_R16G16B16A16_SNORM: kind = Snorm16, comps = 4; break;
+        default: return VK_NULL_HANDLE;
+    }
+    VkDeviceSize ov_offset = 0;
+    if (find_overlay(address, size, &ov_offset)) return VK_NULL_HANDLE;
+    const uint32_t src_bytes = (kind == Half || kind == Unorm16 || kind == Snorm16 ? 2u : 1u) * comps;
+    const uint64_t count = size / src_bytes;
+    if (!count || count * comps * 4 > (64ull << 20)) return VK_NULL_HANDLE;
+    const VkFormat wide = comps == 1 ? VK_FORMAT_R32_UINT : comps == 2 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_R32G32B32A32_UINT;
+    const uint64_t dst_size = count * comps * 4;
+    const uint64_t key = (address * 0x9E3779B97F4A7C15ull) ^ (size << 8) ^ static_cast<uint64_t>(format);
+    if (auto it = widened_texels_.find(key); it != widened_texels_.end())
+        return texel_view_at(it->second.first, wide, it->second.second, dst_size);
+    const VkDeviceSize align = std::max<VkDeviceSize>(vk()->props.limits.minTexelBufferOffsetAlignment, 16);
+    std::vector<uint8_t> src(count * src_bytes);
+    if (!safe_read(src.data(), reinterpret_cast<const void*>(address), src.size())) return VK_NULL_HANDLE;
+    Staging::Alloc a = staging_->alloc(dst_size, align);
+    if (!a.data) return VK_NULL_HANDLE;
+    auto* out = reinterpret_cast<float*>(a.data);
+    const uint64_t n = count * comps;
+    for (uint64_t i = 0; i < n; i++) {
+        float v;
+        switch (kind) {
+            case Half: {
+                uint16_t h;
+                memcpy(&h, &src[i * 2], 2);
+                const uint32_t sign = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+                if (!e) v = std::ldexp(static_cast<float>(m), -24);
+                else if (e == 31) v = m ? NAN : INFINITY;
+                else v = std::ldexp(1.0f + m / 1024.0f, static_cast<int>(e) - 15);
+                if (sign) v = -v;
+                break;
+            }
+            case Unorm8: v = src[i] / 255.0f; break;
+            case Snorm8: v = std::max(static_cast<int8_t>(src[i]) / 127.0f, -1.0f); break;
+            case Unorm16: {
+                uint16_t u;
+                memcpy(&u, &src[i * 2], 2);
+                v = u / 65535.0f;
+                break;
+            }
+            default: {
+                int16_t u;
+                memcpy(&u, &src[i * 2], 2);
+                v = std::max(u / 32767.0f, -1.0f);
+                break;
+            }
+        }
+        out[i] = v;
+    }
+    prof_copied_bytes_ += dst_size;
+    widened_texels_[key] = {a.buffer, a.offset};
+    static int logged = 0;
+    if (nvn::first_times(logged, 8))
+        NVN_LOG("texel buffer %s c%u[0x%x]: formato %d leído como entero: %llu texels ensanchados a float de 32 bits\n",
+                nvnshader::stage_name(s), r.cbuf_index, r.cbuf_offset, static_cast<int>(format),
+                static_cast<unsigned long long>(count));
+    return texel_view_at(a.buffer, wide, a.offset, dst_size);
 }
 
 bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r, Texture*& tex, TextureViewDesc& v) {

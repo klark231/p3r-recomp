@@ -139,3 +139,9 @@ and +-Inf outputs become 0 and the rest is clamped to 65504. With the extreme pr
 adaptation) the white wash over the strip mall went away, which points at a few bad pixels spread by those passes.
 <data>/no_finite_colors at translation: as before. Unreal variables a preset stops setting get the game's own value back
 (ue_cvars.cpp keeps it from before its first write); before, the extreme preset's 40 extra variables stayed until a restart.
+
+Texel buffers of half floats or normalized integers that a shader declares unsigned (Eden's integer_textures: what it
+reads is only used as bits): the GPU's texel fetch hands the shader 32-bit floats from them, so the copy is widened to
+32-bit floats and viewed as R32..._UINT (executor.cpp, texel_as_float32). After a load, P3R's vertex shaders read an
+R16_SFLOAT buffer this way, which Vulkan leaves undefined, and threw vertices across the screen.
+<data>/sin_texel_float32 (at start): as before. The green of the 0.22-0.25 reports is the Dark Hour's own.

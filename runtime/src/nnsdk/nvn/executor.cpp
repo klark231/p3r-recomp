@@ -1982,6 +1982,7 @@ private:
     // de luz de los translúcidos. Con una sola capa siempre, solo se pintaba el corte 0: el resto de la tabla quedaba a
     // blanco y la imagen final salía en blanco y negro. <datos>/sin_capas (al crear la vista): una capa, como antes.
     uint32_t attachment_layers(const Texture& t, const TextureViewDesc& v) const;
+    bool cube_layers(const Texture& t, int view_target) const;
     void clear_layers(const Texture& t, const TextureViewDesc& v, uint32_t* base, uint32_t* count) const;
     // Far shadows at half rate (sombras_lejanas_alternas): this frame keeps the far cascade drawn the frame before.
     bool far_cascade_kept(const Texture& t) const { return t.far_cascade_frame != 0 && t.far_cascade_frame == frame_; }
@@ -8301,7 +8302,8 @@ void Executor::clear_layers(const Texture& t, const TextureViewDesc& v, uint32_t
     *base = (v.flags & kViewLayers) ? static_cast<uint32_t>(std::max<int>(v.base_layer, 0)) : 0u;
     *count = 1;
     const int target = (v.flags & kViewTarget) ? v.target : t.desc.target;
-    if (t.desc.target != kTarget2DArray || target != kTarget2DArray || NVN_FLAG("sin_capas")) return;
+    const bool cube = cube_layers(t, target);
+    if ((!cube && (t.desc.target != kTarget2DArray || target != kTarget2DArray)) || NVN_FLAG("sin_capas")) return;
     const uint32_t total = std::max<uint32_t>(t.layers, 1);
     if (*base >= total) {
         *base = 0;
@@ -8310,6 +8312,18 @@ void Executor::clear_layers(const Texture& t, const TextureViewDesc& v, uint32_t
     if (!(v.flags & kViewLayers)) *count = total;
     else if (v.layers > 1) *count = std::min<uint32_t>(static_cast<uint32_t>(v.layers), total - *base);
     else if (v.layers == 0 && *base == 0) *count = total;
+}
+
+// A cube (or cube array) bound as a render target without a view that picks one face is a layered framebuffer of its
+// faces, the shader saying which one it draws (gl_Layer), and a clear through it clears every face. Unreal draws its
+// point lights' shadow cubes and its reflection captures this way (one draw for the six faces). With one layer only
+// face 0 was drawn or cleared: the other five kept whatever was in memory (NaN and huge values in P3R's reports), so
+// point-light shadows were missing and reflections lit scenes white. A view of one face (SetLayers(n, 1)) is still that
+// face alone. <data>/sin_capas_cubo (when the view is made): one layer, as before.
+bool Executor::cube_layers(const Texture& t, int view_target) const {
+    static const bool off = NVN_FLAG("sin_capas_cubo");
+    return !off && (t.desc.target == kTargetCube || t.desc.target == kTargetCubeArray) &&
+           (view_target == kTargetCube || view_target == kTargetCubeArray || view_target == kTarget2DArray);
 }
 
 uint32_t Executor::attachment_layers(const Texture& t, const TextureViewDesc& v) const {
@@ -8323,7 +8337,7 @@ uint32_t Executor::attachment_layers(const Texture& t, const TextureViewDesc& v)
     if (t.desc.target == kTarget3D && target == kTarget3D && format && !is_depth_format(format->vk) &&
         !NVN_FLAG("sin_3d_compatible_2d"))
         total = std::max<uint32_t>(static_cast<uint32_t>(t.desc.depth) >> level, 1);
-    else if (t.desc.target == kTarget2DArray && target == kTarget2DArray)
+    else if ((t.desc.target == kTarget2DArray && target == kTarget2DArray) || cube_layers(t, target))
         total = std::max<uint32_t>(t.layers, 1);
     uint32_t layers = total;
     if (total > 1 && (v.flags & kViewLayers)) {

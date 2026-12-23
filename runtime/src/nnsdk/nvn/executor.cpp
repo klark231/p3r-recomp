@@ -3923,6 +3923,27 @@ private:
     // keep_cpu_writes_in_overlays does at the start of a submit: 1 merged (still the GPU's, with the CPU's stretches),
     // 0 can't tell (no copy from its fingerprint, most of it rewritten), -1 dropped while patching (no staging).
     int absorb_cpu_writes(uint64_t start);
+    // The shadow copy of a new overlay's memory right away (it used to wait for the next submit, so a CPU write in the
+    // same one had nothing to be told apart from and the overlay was lost).
+    void shadow_new_overlay(uint64_t start, uint64_t size, uint64_t hash) {
+        static const bool off = NVN_FLAG("sin_mezclar_cpu") || NVN_FLAG("sin_mezclar_cpu_al_escribir");
+        if (off || size < 256 || size > kCpuShadowMax) return;
+        auto [it, fresh] = cpu_shadows_.try_emplace(start);
+        if (!fresh && it->second.bytes.size() == size) {
+            memcpy(it->second.bytes.data(), reinterpret_cast<const void*>(start), size);
+            it->second.hash = hash;
+            return;
+        }
+        if (!fresh) cpu_shadow_bytes_ -= it->second.bytes.size();
+        if (cpu_shadow_bytes_ + size > kCpuShadowTotal) {
+            cpu_shadows_.erase(it);
+            return;
+        }
+        const auto* mem = reinterpret_cast<const uint8_t*>(start);
+        it->second.bytes.assign(mem, mem + size);
+        it->second.hash = hash;
+        cpu_shadow_bytes_ += size;
+    }
     // El overlay de un rango que escribe un shader (lo crea si hace falta). may_copy = false con un render pass abierto
     // o con descriptores ya grabados: sin copias en la GPU, así que no se une con los que solapa (se sustituyen, como antes).
     const Overlay* make_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_copy = true);
@@ -16437,6 +16458,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         o.size = size;
         o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
         o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(address), size);
+        shadow_new_overlay(address, size, o.cpu_hash);
         o.checked = submit_index_;
         o.writers = writers;  // sigue siendo de la GPU (otra unión, compactación)
         o.written = written;
@@ -16537,6 +16559,7 @@ void Executor::rescue_fresh_straddlers(uint64_t address, uint64_t size) {
             o.size = p.size;
             o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
             o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(p.start), p.size);
+            shadow_new_overlay(p.start, p.size, o.cpu_hash);
             o.checked = submit_index_;
             o.writers = p.writers;
             o.written = p.written;
@@ -16614,6 +16637,7 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
     filter_overlay(address, size, +1);
     o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(address), size);
+    shadow_new_overlay(address, size, o.cpu_hash);
     o.checked = submit_index_;
     *offset = o.offset;
     if (vigilar_nan_) {  // DEPURACIÓN: quién lo crea y lo que copia de la memoria del juego

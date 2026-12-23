@@ -3919,6 +3919,10 @@ private:
     size_t cpu_shadow_bytes_ = 0;
     static constexpr uint64_t kCpuShadowMax = 8u << 20, kCpuShadowTotal = 48u << 20;
     void keep_cpu_writes_in_overlays();
+    // 0.0.x (from MH Stories 3's port work): one overlay whose memory the CPU changed, merged from its shadow copy as
+    // keep_cpu_writes_in_overlays does at the start of a submit: 1 merged (still the GPU's, with the CPU's stretches),
+    // 0 can't tell (no copy from its fingerprint, most of it rewritten), -1 dropped while patching (no staging).
+    int absorb_cpu_writes(uint64_t start);
     // El overlay de un rango que escribe un shader (lo crea si hace falta). may_copy = false con un render pass abierto
     // o con descriptores ya grabados: sin copias en la GPU, así que no se une con los que solapa (se sustituyen, como antes).
     const Overlay* make_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_copy = true);
@@ -15701,7 +15705,9 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
         std::shared_lock cache_lock(pipeline_cache_lock_);
         r = make_compute_pipeline(stripped ? cs.stripped_module : cs.module, l.pipeline, pipeline_cache_, p);
     }
-    if (r != VK_SUCCESS) NVN_LOG("vkCreateComputePipelines: %s\n", vk_result_name(r));
+    if (r != VK_SUCCESS)
+        NVN_LOG("vkCreateComputePipelines: %s (compute %016llx%s)\n", vk_result_name(r), static_cast<unsigned long long>(cs.print),
+                stripped ? ", variante recortada" : "");
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
     prof_pipeline_us_ += created_us;
@@ -15765,6 +15771,49 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
 // used in the last few have their game bytes compared with the copy taken with their fingerprint; only the stretches the
 // CPU changed are copied into the overlay (patch_overlay) and the rest of the GPU's data stays. Up to kCpuShadowMax per
 // overlay and kCpuShadowTotal in all; past that, an overlay goes as before. <datos>/sin_mezclar_cpu: as before.
+int Executor::absorb_cpu_writes(uint64_t start) {
+    static const bool off = NVN_FLAG("sin_mezclar_cpu") || NVN_FLAG("sin_mezclar_cpu_al_escribir");
+    if (off || !keep_gpu_overlays_) return 0;
+    auto it = overlays_.find(start);
+    if (it == overlays_.end()) return 0;
+    Overlay& o = it->second;
+    auto sh = cpu_shadows_.find(start);
+    if (!o.buffer || !o.writers || sh == cpu_shadows_.end() || sh->second.hash != o.cpu_hash ||
+        sh->second.bytes.size() != o.size)
+        return 0;
+    constexpr uint64_t kGap = 256;
+    const uint8_t* mem = reinterpret_cast<const uint8_t*>(start);
+    std::vector<uint8_t>& ref = sh->second.bytes;
+    std::vector<std::pair<uint64_t, uint64_t>> runs;
+    for (uint64_t at = 0; at < o.size; at += kGap) {
+        const uint64_t len = std::min<uint64_t>(kGap, o.size - at);
+        if (memcmp(mem + at, ref.data() + at, len) == 0) continue;
+        if (!runs.empty() && runs.back().first + runs.back().second + kGap >= at)
+            runs.back().second = at + len - runs.back().first;
+        else
+            runs.push_back({at, len});
+    }
+    uint64_t changed = 0;
+    for (const auto& [at, len] : runs) changed += len;
+    if (changed * 2 > o.size) return 0;  // most of it rewritten: the CPU's, as before
+    for (const auto& [at, len] : runs) {
+        memcpy(ref.data() + at, mem + at, len);
+        patch_overlay(it, start + at, len);
+        it = overlays_.find(start);
+        if (it == overlays_.end()) return -1;  // no staging: patch_overlay dropped it
+    }
+    it->second.cpu_hash = overlay_hash(mem, it->second.size);
+    it->second.checked = submit_index_;
+    sh->second.hash = overlay_hash(ref.data(), ref.size()) == it->second.cpu_hash ? it->second.cpu_hash : 0;
+    static long long logged = 0;  // DEPURACIÓN
+    if (nvn::first_then_every(logged, 8, 1000))
+        NVN_LOG("overlay %#llx+%llu: la CPU cambió %llu bytes en %zu trozos en mitad de un envío; solo esos pasan al overlay, "
+                "lo de la GPU se queda (%lld veces)\n",
+                static_cast<unsigned long long>(start), static_cast<unsigned long long>(it->second.size),
+                static_cast<unsigned long long>(changed), runs.size(), logged);
+    return 1;
+}
+
 void Executor::keep_cpu_writes_in_overlays() {
     static const bool off = NVN_FLAG("sin_mezclar_cpu");
     if (off || !keep_gpu_overlays_) return;
@@ -16836,6 +16885,14 @@ void Executor::cpu_wrote_partial(const std::vector<uint64_t>& kept, uint64_t add
     for (auto it = first_overlay_touching(address); it != overlays_.end() && it->first < address + size;) {
         const uint64_t start = it->first, end = start + it->second.size;
         if (std::find(kept.begin(), kept.end(), start) == kept.end()) {
+            // P3R: the GPU scene's buffer (the primitive and lightmap data its compute scatters, 3 MB) shares its range
+            // with the upload area the game rewrites every frame; a rewrite during the submit lost the whole overlay
+            // (lightmap scales of thousands and Inf: the orange and white glare, until a menu re-uploaded it all). Its
+            // shadow copy tells the CPU's stretches apart: only those go to the overlay.
+            if (const int merged = absorb_cpu_writes(start); merged != 0) {
+                it = overlays_.lower_bound(merged > 0 ? end : start);
+                continue;
+            }
             erase_reason(rewrote_why(it->second, "la CPU reescribió su rango (su huella cambió) antes de un comando que escribe "
                                                  "en una parte"),
                          address, size);  // DEPURACIÓN

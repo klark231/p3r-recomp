@@ -3923,6 +3923,18 @@ private:
     // keep_cpu_writes_in_overlays does at the start of a submit: 1 merged (still the GPU's, with the CPU's stretches),
     // 0 can't tell (no copy from its fingerprint, most of it rewritten), -1 dropped while patching (no staging).
     int absorb_cpu_writes(uint64_t start);
+    // Before a dispatch: the overlay holding [address, address+size), if the CPU changed its memory, gets those changes
+    // (absorb_cpu_writes) instead of being found stale and dropped further on.
+    void absorb_before_use(uint64_t address, uint64_t size) {
+        if (!keep_gpu_overlays_ || overlays_.empty() || !overlay_maybe_in(address, size)) return;
+        auto it = overlays_.upper_bound(address);
+        if (it == overlays_.begin()) return;
+        --it;
+        if (address >= it->first + it->second.size || !it->second.buffer || !it->second.writers) return;
+        if (auto sh = cpu_shadows_.find(it->first); sh == cpu_shadows_.end() || sh->second.hash != it->second.cpu_hash) return;
+        if (overlay_hash(reinterpret_cast<const uint8_t*>(it->first), it->second.size) == it->second.cpu_hash) return;
+        absorb_cpu_writes(it->first);
+    }
     // The shadow copy of a new overlay's memory right away (it used to wait for the next submit, so a CPU write in the
     // same one had nothing to be told apart from and the overlay was lost).
     void shadow_new_overlay(uint64_t start, uint64_t size, uint64_t hash) {
@@ -15823,9 +15835,13 @@ int Executor::absorb_cpu_writes(uint64_t start) {
         it = overlays_.find(start);
         if (it == overlays_.end()) return -1;  // no staging: patch_overlay dropped it
     }
-    it->second.cpu_hash = overlay_hash(mem, it->second.size);
+    // The fingerprint of what the overlay now holds from the CPU (the copy), not of the memory: the game may be writing
+    // it right now, and what it writes after the comparison then shows up as a change the next time instead of leaving
+    // the copy out of step (which lost the overlay at the next look).
+    const uint64_t synced = overlay_hash(ref.data(), ref.size());
+    it->second.cpu_hash = synced;
     it->second.checked = submit_index_;
-    sh->second.hash = overlay_hash(ref.data(), ref.size()) == it->second.cpu_hash ? it->second.cpu_hash : 0;
+    sh->second.hash = synced;
     static long long logged = 0;  // DEPURACIÓN
     if (nvn::first_then_every(logged, 8, 1000))
         NVN_LOG("overlay %#llx+%llu: la CPU cambió %llu bytes en %zu trozos en mitad de un envío; solo esos pasan al overlay, "
@@ -16885,6 +16901,7 @@ void Executor::prepare_dispatch_overlays() {
         }
         if (!range.address || !range.size) continue;
         const uint64_t size = std::min<uint64_t>(range.size, kStagingChunk);
+        absorb_before_use(range.address, size);
         if (r.is_written) {
             if (make_overlay(range.address, size, &off)) note_overlay_written(range.address, kWrittenByCompute);
         } else if (!find_overlay(range.address, size, &off)) {

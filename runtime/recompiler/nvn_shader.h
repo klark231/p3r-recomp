@@ -163,6 +163,11 @@ struct Options {
     // skinning de la cara del cazador (793657b4) tomaba el caso que pone los pesos a cero (1/0 → NaN, la cabeza no se
     // ve). Se emite OpReturn: nunca se ejecuta y no le da al compilador nada que suponer.
     bool broken_unreachable = false;
+    // 0.26z29 (MH Stories 3): OpVectorExtractDynamic on a subgroup mask or ballot (uvec4) indexed by
+    // gl_SubgroupInvocationID / 32 is refused by Qualcomm's proprietary compiler (VK_ERROR_UNKNOWN). Eden's
+    // has_broken_spirv_subgroup_mask_vector_extract_dynamic picks the word with four selects instead (tools/vkcheck,
+    // Adreno 730: all 22 refused compute shaders of MH Stories 3 compiled that way).
+    bool broken_mask_extract = false;
     // Memoria compartida que solo es privada de cada invocación (el compilador de NVN derrama registros ahí, en
     // tid·28 + k en el skinning de la cara) a la memoria local (Private): con esos stores a Workgroup dentro de los casos
     // de un switch, el driver de Qualcomm dejaba los pesos a cero (NaN en todo el grupo). Solo si se demuestra que las

@@ -17707,6 +17707,27 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             resolve_image(Stage::Compute, *cs, r, b.tex, b.view);
         else if (resolve_texture(Stage::Compute, r, b.tex, b.view, b.smp))
             alias_to_target(b.tex, b.view);
+        // A texture at the very address of one of the shader's images is the image's word (a size query on the image:
+        // GetDimensions on a RWTexture3D, see nvn_shader.cpp before EmitSPIRV): the image's texture, as the GPU reads
+        // that word. P3R's volumetric lightmap indirection patch (2b016257815c7cd9) takes its bounds from it.
+        // <data>/sin_consulta_tipo_imagen: as before.
+        static const bool query_image_types_off = NVN_FLAG("sin_consulta_tipo_imagen");
+        if (r.kind == Resource::Texture && r.count <= 1 && !query_image_types_off)
+            for (const Resource& o : cs->shader.resources) {
+                if (o.kind != Resource::Image || o.cbuf_index != r.cbuf_index || o.cbuf_offset != r.cbuf_offset) continue;
+                Texture* it = nullptr;
+                TextureViewDesc iv{};
+                if (resolve_image(Stage::Compute, *cs, o, it, iv) && it) {
+                    b.tex = it;
+                    b.view = iv;
+                    static int logged = 0;
+                    if (nvn::first_times(logged, 6) || frame_ == trace_frame_)
+                        NVN_LOG("%scompute %016llx: textura c%u[0x%x] en el handle de su imagen -> %dx%dx%d\n",
+                                frame_ == trace_frame_ ? "F " : "", static_cast<unsigned long long>(cs->print), r.cbuf_index,
+                                r.cbuf_offset, it->desc.width, it->desc.height, it->desc.depth);
+                }
+                break;
+            }
         if (b.tex) flush_clears(b.tex);  // su borrado diferido, antes de leerla o escribirla
         if (b.tex) apply_texel_writes(*b.tex);
         // A 3D texture whose first use is this shader writing it starts as zeros (ensure_image), not as its memory's

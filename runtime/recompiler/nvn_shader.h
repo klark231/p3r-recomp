@@ -81,6 +81,7 @@ struct Translated {
     int conditional_barriers = 0;  // barreras de grupo dentro de un if/bucle que se quitaron (ver keep_conditional_barriers)
     int uniform_barriers = 0;      // las que se dejaron por estar en flujo uniforme (Options::uniform_barriers; no va en la caché)
     uint32_t integer_textures = 0; // texturas declaradas U32 porque el shader las lee como enteros (no va en la caché)
+    uint32_t query_image_types = 0; // texturas solo de consultas de tamaño que toman el tipo de su imagen
     int shared_to_local = 0;       // accesos a memoria compartida privada de cada invocación pasados a memoria local
                                    // (ver Options::shared_to_local; no va en la caché de SPIR-V: 0 si sale de ella)
     // Optimizador de SPIRV-Tools (Options::optimize_stages): 1 si el SPIR-V salió de él, -1 si falló (spirv_opt_error; queda
@@ -242,6 +243,9 @@ struct Options {
     // copy (compute 0116f7b4340833d6, B10G11R11 and RGBA8 30x5x5 into the brick atlas) copied junk: green and red light
     // over the station and the mall. Empty: as always.
     std::vector<std::pair<uint32_t, uint32_t>> float_handles;
+    // A texture used only by size queries at the address of an image takes the image's type (see nvn_shader.cpp, before
+    // EmitSPIRV). Part of the cache key (kKeyVersion).
+    bool query_image_types = true;
     // Pixel shader: texturas (por la dirección de su handle) que son un adjunto de color del pase que el draw está
     // escribiendo y que el shader lee en su propio píxel (mezcla programable de NVN: el juego pone una barrera
     // ORDER_FRAGMENTS_TILED antes). Se declaran input attachment con ese índice y cada muestreo es un subpassLoad: el

@@ -3939,6 +3939,17 @@ private:
     // keep_cpu_writes_in_overlays does at the start of a submit: 1 merged (still the GPU's, with the CPU's stretches),
     // 0 can't tell (no copy from its fingerprint, most of it rewritten), -1 dropped while patching (no staging).
     int absorb_cpu_writes(uint64_t start);
+    // The words the CPU changed in an overlay's memory since its shadow copy, exactly: runs of differing 4-byte words
+    // (offset, bytes), only touching ones joined. It used to be 256-byte blocks joined across gaps of up to a block, and
+    // the copy took the CPU's memory for all of it: GPU-written entries beside an upload slot went back to stale memory.
+    // P3R: the lightmap entries the GPU scene's compute scatters next to the CPU's upload area; the objects they light
+    // (the station's kiosk, its escalators) came out red at ~64000 and the screen orange. <data>/mezcla_por_bloques
+    // (live): 256-byte blocks as before.
+    static void cpu_changed_runs(const uint8_t* mem, const uint8_t* ref, uint64_t size, bool blocks,
+                                 std::vector<std::pair<uint64_t, uint64_t>>& runs);
+    // patch_overlay for many runs at once: one staging allocation, one copy with a region per run, one barrier pair.
+    // false if there was no staging (the overlay is dropped, as patch_overlay does).
+    bool patch_overlay_runs(std::map<uint64_t, Overlay>::iterator it, const std::vector<std::pair<uint64_t, uint64_t>>& runs);
     // Before a dispatch: the overlay holding [address, address+size), if the CPU changed its memory, gets those changes
     // (absorb_cpu_writes) instead of being found stale and dropped further on.
     // Instead of dropping an overlay whose memory the CPU changed (find_overlay, gather_overlays, merge_overlays): merge
@@ -15854,27 +15865,17 @@ int Executor::absorb_cpu_writes(uint64_t start) {
     if (!o.buffer || !o.writers || sh == cpu_shadows_.end() || sh->second.hash != o.cpu_hash ||
         sh->second.bytes.size() != o.size)
         return 0;
-    constexpr uint64_t kGap = 256;
     const uint8_t* mem = reinterpret_cast<const uint8_t*>(start);
     std::vector<uint8_t>& ref = sh->second.bytes;
     std::vector<std::pair<uint64_t, uint64_t>> runs;
-    for (uint64_t at = 0; at < o.size; at += kGap) {
-        const uint64_t len = std::min<uint64_t>(kGap, o.size - at);
-        if (memcmp(mem + at, ref.data() + at, len) == 0) continue;
-        if (!runs.empty() && runs.back().first + runs.back().second + kGap >= at)
-            runs.back().second = at + len - runs.back().first;
-        else
-            runs.push_back({at, len});
-    }
+    cpu_changed_runs(mem, ref.data(), o.size, NVN_FLAG("mezcla_por_bloques"), runs);
     uint64_t changed = 0;
     for (const auto& [at, len] : runs) changed += len;
     if (changed * 2 > o.size) return 0;  // most of it rewritten: the CPU's, as before
-    for (const auto& [at, len] : runs) {
-        memcpy(ref.data() + at, mem + at, len);
-        patch_overlay(it, start + at, len);
-        it = overlays_.find(start);
-        if (it == overlays_.end()) return -1;  // no staging: patch_overlay dropped it
-    }
+    for (const auto& [at, len] : runs) memcpy(ref.data() + at, mem + at, len);
+    if (!runs.empty() && !patch_overlay_runs(it, runs)) return -1;  // no staging: dropped
+    it = overlays_.find(start);
+    if (it == overlays_.end()) return -1;
     // The fingerprint of what the overlay now holds from the CPU (the copy), not of the memory: the game may be writing
     // it right now, and what it writes after the comparison then shows up as a change the next time instead of leaving
     // the copy out of step (which lost the overlay at the next look).
@@ -15946,28 +15947,18 @@ void Executor::keep_cpu_writes_in_overlays() {
                 continue;
             }
         }
-        // The stretches the CPU changed, in 256-byte blocks, joined across gaps shorter than a block.
+        // The words the CPU changed (cpu_changed_runs).
         runs.clear();
         std::vector<uint8_t>& ref = sh->second.bytes;
-        for (uint64_t at = 0; at < o.size; at += kGap) {
-            const uint64_t len = std::min<uint64_t>(kGap, o.size - at);
-            if (memcmp(mem + at, ref.data() + at, len) == 0) continue;
-            if (!runs.empty() && runs.back().first + runs.back().second + kGap >= at)
-                runs.back().second = at + len - runs.back().first;
-            else
-                runs.push_back({at, len});
-        }
+        cpu_changed_runs(mem, ref.data(), o.size, NVN_FLAG("mezcla_por_bloques"), runs);
         uint64_t changed = 0;
         for (const auto& [at, len] : runs) changed += len;
         if (runs.empty() || changed * 2 > o.size) {  // nothing to tell apart, or most of it rewritten: as before
             it = next;
             continue;
         }
-        for (const auto& [at, len] : runs) {
-            memcpy(ref.data() + at, mem + at, len);  // before the patch: what it copies is what the copy now holds
-            patch_overlay(it, start + at, len);
-            if (overlays_.find(start) == overlays_.end()) break;  // no staging: patch_overlay dropped it
-        }
+        for (const auto& [at, len] : runs) memcpy(ref.data() + at, mem + at, len);  // what the copy now holds
+        patch_overlay_runs(it, runs);  // no staging: it drops the overlay
         if (auto o2 = overlays_.find(start); o2 != overlays_.end()) {
             sh->second.hash = o2->second.cpu_hash;
             if (overlay_hash(ref.data(), ref.size()) != o2->second.cpu_hash) sh->second.hash = 0;  // the CPU wrote meanwhile
@@ -17378,6 +17369,80 @@ std::map<uint64_t, Executor::Overlay>::iterator Executor::overlay_containing(uin
     if (address + size > it->first + o.size || !o.buffer) return overlays_.end();
     if (!overlay_unchanged(it->first, o)) return overlays_.end();  // la CPU ya lo había reescrito: fuera, como antes
     return it;
+}
+
+void Executor::cpu_changed_runs(const uint8_t* mem, const uint8_t* ref, uint64_t size, bool blocks,
+                                std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+    constexpr uint64_t kBlock = 256;
+    runs.clear();
+    for (uint64_t at = 0; at < size; at += kBlock) {
+        const uint64_t len = std::min<uint64_t>(kBlock, size - at);
+        if (memcmp(mem + at, ref + at, len) == 0) continue;
+        if (blocks) {  // as before: whole blocks, joined across gaps shorter than a block
+            if (!runs.empty() && runs.back().first + runs.back().second + kBlock >= at)
+                runs.back().second = at + len - runs.back().first;
+            else
+                runs.push_back({at, len});
+            continue;
+        }
+        for (uint64_t w = at; w < at + len; w += 4) {  // the words that differ, touching ones joined
+            const uint64_t n = std::min<uint64_t>(4, at + len - w);
+            if (memcmp(mem + w, ref + w, n) == 0) continue;
+            if (!runs.empty() && runs.back().first + runs.back().second == w)
+                runs.back().second += n;
+            else
+                runs.push_back({w, n});
+        }
+    }
+}
+
+bool Executor::patch_overlay_runs(std::map<uint64_t, Overlay>::iterator it,
+                                  const std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+    Overlay& o = it->second;
+    const uint64_t start = it->first;
+    uint64_t total = 0;
+    for (const auto& [at, len] : runs) total += len;
+    if (!total) return true;
+    split_why_ = "parche de overlay (escritura de la CPU)";
+    end_render_pass();  // las copias no van dentro de un pase
+    st_.rt_dirty = true;
+    full_barrier();  // lo que la GPU hiciera antes con el overlay, terminado
+    // In staging chunks: as many runs per copy command as fit in one allocation.
+    size_t k = 0;
+    while (k < runs.size()) {
+        uint64_t bytes = 0;
+        size_t end = k;
+        while (end < runs.size() && (end == k || bytes + runs[end].second <= kStagingChunk - 256)) bytes += runs[end++].second;
+        Staging::Alloc a = staging_->alloc(bytes, 16);
+        if (!a.data) {  // sin staging: como antes, el overlay fuera
+            erase_reason("sin staging para copiarle lo que escribe la CPU", start + runs[k].first, runs[k].second);  // DEPURACIÓN
+            erase_overlay(it);
+            return false;
+        }
+        std::vector<VkBufferCopy> regions;
+        regions.reserve(end - k);
+        uint64_t off = 0;
+        for (size_t r = k; r < end; r++) {
+            memcpy(a.data + off, reinterpret_cast<const void*>(start + runs[r].first), runs[r].second);
+            regions.push_back({a.offset + off, o.offset + runs[r].first, runs[r].second});
+            off += runs[r].second;
+        }
+        note_gpu_work();
+        vkCmdCopyBuffer(cmd_, a.buffer, o.buffer, static_cast<uint32_t>(regions.size()), regions.data());
+        k = end;
+    }
+    full_barrier();
+    {  // la devolución no debe tomar estos bytes por de la GPU: pasan a su referencia; la huella de ahora es la suya
+        std::lock_guard lock(wb_mutex_);
+        if (auto w = wb_state_.find(start); w != wb_state_.end() && w->second.base.size() == o.size)
+            for (const auto& [at, len] : runs)
+                memcpy(w->second.base.data() + at, reinterpret_cast<const void*>(start + at), len);
+        delivered_hash_.erase(start);
+        o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(start), o.size);
+    }
+    o.checked = submit_index_;
+    if (!skin_pals_.empty()) skin_note_write(start, o.size, o.size);
+    return true;
 }
 
 void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t address, uint64_t size) {

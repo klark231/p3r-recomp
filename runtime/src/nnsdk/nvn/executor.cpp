@@ -322,6 +322,17 @@ bool unsigned_sampled_view(const Texture& t, const TextureViewDesc& v) {
     return unsigned_color_format(effective_view_format(t, v));
 }
 
+// A sampled view that gives floats: neither unsigned (unsigned_sampled_view) nor a signed integer format.
+bool float_sampled_view(const Texture& t, const TextureViewDesc& v) {
+    if (unsigned_sampled_view(t, v)) return false;
+    switch (effective_view_format(t, v)) {
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_UNDEFINED: return false;
+        default: return true;
+    }
+}
+
 // Posición de un tipo en el variant Command (para recorrer listas con un switch, sin std::visit).
 template <typename T, typename V>
 struct VariantIndex;
@@ -17743,9 +17754,37 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         }
         textures.push_back(b);
     }
+    // A texture the shader takes as integer bits (declared integer) but bound with a float view: the same compute with
+    // it declared float (float_variant), as Maxwell reads it. P3R's volumetric lightmap brick copy (0116f7b4340833d6:
+    // B10G11R11 and RGBA8 bricks into the atlas) read undefined bits that way on Turnip: junk lighting, green and red.
+    // <data>/sin_variante_float (live): as before.
+    const ProgramStage* run = cs;
+    if (!NVN_FLAG("sin_variante_float")) {
+        uint64_t float_bits = 0;
+        for (const Bound& b : textures) {
+            if (!b.tex || b.r->kind != Resource::Texture || !b.r->is_integer) continue;
+            const size_t k = static_cast<size_t>(b.r - cs->shader.resources.data());
+            if (k < 64 && float_sampled_view(*b.tex, b.view)) float_bits |= uint64_t{1} << k;
+        }
+        if (float_bits) {
+            const ProgramStage* fv = nvn::float_variant(*cs, float_bits);
+            // Only if its images keep their types (an image filled with the texture's bits could change with it): the
+            // storage views below are made from this stage's resources.
+            bool same = fv != nullptr;
+            for (size_t k = 0; same && k < cs->shader.resources.size(); k++)
+                same = cs->shader.resources[k].kind != Resource::Image ||
+                       cs->shader.resources[k].is_integer == fv->shader.resources[k].is_integer;
+            if (same) run = fv;
+            static int logged = 0;
+            if (nvn::first_times(logged, 12))
+                NVN_LOG("compute %016llx: texturas 0x%llx declaradas enteras con una vista float: %s\n",
+                        static_cast<unsigned long long>(cs->print), static_cast<unsigned long long>(float_bits),
+                        same ? "variante float" : fv ? "la variante cambia sus imágenes: no se usa" : "sin variante");
+        }
+    }
 
     const ProgramStage* stages[kStages] = {};
-    stages[S] = cs;
+    stages[S] = run;
     // Arrays bindless (set 1): las sondas de reflexión que mezcla el compute 140589 (c6[0xc83c], sampler 263).
     Layout* early_layout = cs->shader.has_bindless_set && fast_bindless_ ? &layout(stages) : nullptr;  // como en draw()
     const VkDescriptorSet bindless = cs->shader.has_bindless_set ? [&] {
@@ -17754,7 +17793,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     }() : VK_NULL_HANDLE;
     if (cs->shader.has_bindless_set && !bindless) return skipped("sin set bindless");
     Layout& l = early_layout ? *early_layout : layout(stages);
-    VkPipeline p = compute_pipeline(*cs, l);
+    VkPipeline p = compute_pipeline(*run, l);
     if (!p) return skipped("sin pipeline");
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
 

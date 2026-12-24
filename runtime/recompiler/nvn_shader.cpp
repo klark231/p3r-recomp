@@ -1023,6 +1023,7 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         // Más las que pide el draw (Options::integer_handles: su vista enlazada es entera).
         auto integers = integer_textures(program, options.integer_images);
         integers.insert(options.integer_handles.begin(), options.integer_handles.end());
+        for (const auto& handle : options.float_handles) integers.erase(handle);  // Options::float_handles
         if (!integers.empty()) {
             out.integer_textures = static_cast<uint32_t>(integers.size());
             if (env_b) env_b->SetIntegerTextures(integers);

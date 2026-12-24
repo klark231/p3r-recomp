@@ -235,6 +235,13 @@ struct Options {
     // de un depth-stencil, R8UI…). Leer una vista entera con un sampler float es indefinido en Vulkan y en el Adreno da 0
     // (commit 9aa6cb0). Vacío: como siempre.
     std::vector<std::pair<uint32_t, uint32_t>> integer_handles;
+    // The reverse: textures (by their handle's address) that integer_textures would declare integer because the shader
+    // only takes their texels as bits, but which the dispatch or draw has bound with a float view (float_variant). On
+    // Maxwell a texel fetch of a float format gives the decoded floats whatever the shader does with them; declared
+    // integer over a float view, Vulkan leaves it undefined and Turnip gives other bits. P3R: the volumetric lightmap brick
+    // copy (compute 0116f7b4340833d6, B10G11R11 and RGBA8 30x5x5 into the brick atlas) copied junk: green and red light
+    // over the station and the mall. Empty: as always.
+    std::vector<std::pair<uint32_t, uint32_t>> float_handles;
     // Pixel shader: texturas (por la dirección de su handle) que son un adjunto de color del pase que el draw está
     // escribiendo y que el shader lee en su propio píxel (mezcla programable de NVN: el juego pone una barrera
     // ORDER_FRAGMENTS_TILED antes). Se declaran input attachment con ese índice y cada muestreo es un subpassLoad: el

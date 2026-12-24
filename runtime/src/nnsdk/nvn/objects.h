@@ -312,6 +312,8 @@ struct ProgramStage {
     // (nvnshader::Options::unsigned_color_targets, signed_color_targets e integer_handles).
     uint32_t unsigned_color_targets = 0, signed_color_targets = 0;
     std::vector<std::pair<uint32_t, uint32_t>> integer_handles;
+    // Textures declared float whatever the code suggests (float_variant; nvnshader::Options::float_handles).
+    std::vector<std::pair<uint32_t, uint32_t>> float_handles;
     // Pixel shader: alpha test fijo del draw (solo en las etapas de alpha_test_variant; 0 en las del juego).
     // nvnshader::Options::alpha_test_func y alpha_test_ref.
     uint32_t alpha_test_func = 0;
@@ -439,6 +441,9 @@ const ProgramStage* vertex_input_variant(const ProgramStage& stage, uint32_t uin
 const ProgramStage* feedback_variant(const ProgramStage& stage, const std::vector<nvnshader::Options::InputAttachment>& attachments);
 const ProgramStage* integer_variant(const ProgramStage& stage, uint32_t uint_targets, uint32_t sint_targets,
                                     uint64_t textures);
+// The stage (any: compute too) with the textures of bit k of `textures` (its resources k < 64) declared float: the shader
+// takes them as integer bits but they are bound with a float view (Options::float_handles). Same resources, or null.
+const ProgramStage* float_variant(const ProgramStage& stage, uint64_t textures);
 // La variante de un pixel shader con el alpha test fijo de NVN (func: NVNalphaFunc 1…7; ref: SetAlphaRef), encima de la
 // etapa dada (con sus variantes ya puestas). Los mismos recursos (si no, nula). Una por huella, función y referencia.
 const ProgramStage* alpha_test_variant(const ProgramStage& stage, uint32_t func, float ref);

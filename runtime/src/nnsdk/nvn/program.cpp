@@ -365,6 +365,11 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
         for (const auto& [bank, offset] : o.integer_handles) h.u32(bank), h.u32(offset);
     }
     if (!o.integer_images) h.u32(0x494d4700u);
+    if (!o.float_handles.empty()) {  // float_variant: only when there are some (the usual keys stay)
+        h.u32(0x464c5400u);
+        h.u32(static_cast<uint32_t>(o.float_handles.size()));
+        for (const auto& [bank, offset] : o.float_handles) h.u32(bank), h.u32(offset);
+    }
     // La de alpha test (alpha_test_variant): solo si lo es.
     if (o.alpha_test_func) {
         uint32_t ref;
@@ -448,6 +453,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     options.unsigned_color_targets = out.unsigned_color_targets;  // integer_variant (0 y vacío en las del juego)
     options.signed_color_targets = out.signed_color_targets;
     options.integer_handles = out.integer_handles;
+    options.float_handles = out.float_handles;  // float_variant (empty in the game's stages)
     options.input_attachment_handles = out.input_attachments;  // feedback_variant (vacío en las del juego)
     options.alpha_test_func = out.alpha_test_func;  // alpha_test_variant (0 en las del juego)
     options.alpha_test_ref = out.alpha_test_ref;
@@ -2127,6 +2133,53 @@ const nvn::ProgramStage* nvn::integer_variant(const ProgramStage& stage, uint32_
         NVN_LOG("pixel %016llx: variante entera (salidas uint 0x%x int 0x%x, texturas 0x%llx%s): %s\n",
                 static_cast<unsigned long long>(stage.print), uint_targets, sint_targets, static_cast<unsigned long long>(textures),
                 stage.logic_or_targets ? ", sobre la del OR" : "",
+                !ok ? v.shader.error.c_str() : same ? "traducida" : "otros recursos: no se usa");
+        if (ok && !same && v.module) {
+            vkDestroyShaderModule(nvn::vk()->device, v.module, nullptr);
+            v.module = VK_NULL_HANDLE;
+        }
+    }
+    return slot->module ? slot.get() : nullptr;
+}
+
+const nvn::ProgramStage* nvn::float_variant(const ProgramStage& stage, uint64_t textures) {
+    using Key = std::tuple<uint64_t, uint64_t, uint64_t>;
+    static std::mutex mutex;
+    static std::map<Key, std::unique_ptr<ProgramStage>> variants;
+    std::lock_guard lock(mutex);
+    std::unique_ptr<ProgramStage>& slot = variants[{stage.spirv_id, stage.print ? stage.print : stage.code, textures}];
+    if (!slot) {
+        slot = std::make_unique<ProgramStage>();
+        ProgramStage& v = *slot;
+        v.code = stage.code;
+        v.code_size = stage.code_size;
+        v.control = stage.control;
+        v.constants = stage.constants;
+        v.constants_size = stage.constants_size;
+        v.previous_stores = stage.previous_stores;
+        v.logic_or_targets = stage.logic_or_targets;
+        v.unsigned_color_targets = stage.unsigned_color_targets;
+        v.signed_color_targets = stage.signed_color_targets;
+        v.integer_handles = stage.integer_handles;
+        v.input_attachments = stage.input_attachments;
+        v.alpha_test_func = stage.alpha_test_func;
+        v.alpha_test_ref = stage.alpha_test_ref;
+        v.float_handles = stage.float_handles;
+        v.game_control = stage.game_control;
+        v.nvn2_code_waits = stage.nvn2_code_waits;
+        for (size_t i = 0; i < stage.shader.resources.size() && i < 64; i++)
+            if (textures >> i & 1)
+                v.float_handles.push_back({stage.shader.resources[i].cbuf_index, stage.shader.resources[i].cbuf_offset});
+        v.tried = true;
+        const bool ok = translate_stage(v);
+        bool same = ok && v.shader.resources.size() == stage.shader.resources.size();
+        for (size_t i = 0; same && i < v.shader.resources.size(); i++) {
+            const nvnshader::Resource &a = v.shader.resources[i], &b = stage.shader.resources[i];
+            same = a.kind == b.kind && a.binding == b.binding && a.set == b.set && a.cbuf_index == b.cbuf_index &&
+                   a.cbuf_offset == b.cbuf_offset && a.count == b.count;
+        }
+        NVN_LOG("%s %016llx: variante float (texturas 0x%llx): %s\n", nvnshader::stage_name(stage.shader.stage),
+                static_cast<unsigned long long>(stage.print), static_cast<unsigned long long>(textures),
                 !ok ? v.shader.error.c_str() : same ? "traducida" : "otros recursos: no se usa");
         if (ok && !same && v.module) {
             vkDestroyShaderModule(nvn::vk()->device, v.module, nullptr);

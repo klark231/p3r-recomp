@@ -3941,6 +3941,20 @@ private:
     int absorb_cpu_writes(uint64_t start);
     // Before a dispatch: the overlay holding [address, address+size), if the CPU changed its memory, gets those changes
     // (absorb_cpu_writes) instead of being found stale and dropped further on.
+    // Instead of dropping an overlay whose memory the CPU changed (find_overlay, gather_overlays, merge_overlays): merge
+    // just the CPU's stretches into it, when there's a shadow copy to tell them apart and no render pass is open
+    // (patch_overlay closes it). P3R: the GPU scene's 3 MB union (lightmap scales) was still thrown away "al buscarlo"
+    // and "al unirlo": red at 64960 and NaN, the screen white for seconds. <data>/sin_mezclar_al_buscar (live): as before.
+    // 1: kept (it is valid and up to date), 0: not merged (drop it as before), -1: already gone (no staging while
+    // patching: patch_overlay erased it; the iterator must not be used).
+    int keep_rewritten(std::map<uint64_t, Overlay>::iterator it) {
+        if (in_render_pass_ || !merge_on_lookup_) return 0;
+        const uint64_t start = it->first;
+        const int merged = absorb_cpu_writes(start);
+        if (merged < 0 || overlays_.find(start) == overlays_.end()) return -1;
+        return merged > 0 && overlay_unchanged(start, it->second) ? 1 : 0;
+    }
+    bool merge_on_lookup_ = true;  // interruptor sin_mezclar_al_buscar (read_flags)
     void absorb_before_use(uint64_t address, uint64_t size) {
         if (!keep_gpu_overlays_ || overlays_.empty() || !overlay_maybe_in(address, size)) return;
         auto it = overlays_.upper_bound(address);
@@ -6433,6 +6447,7 @@ void Executor::read_flags() {
     templates_ = NVN_FLAG("plantillas");
     skip_set1_ = !NVN_FLAG("sin_saltar_set1");
     mirror_pointer_ssbos_ = !NVN_FLAG("sin_espejo_punteros");
+    merge_on_lookup_ = !NVN_FLAG("sin_mezclar_al_buscar");
     memo_layout_ = !NVN_FLAG("sin_memo_layout");
     front_layouts_ = !NVN_FLAG("sin_tabla_layouts");
     buffer_cache_.watch = NVN_FLAG("vigilar_vertices");
@@ -16010,9 +16025,13 @@ const Executor::Overlay* Executor::find_overlay(uint64_t address, uint64_t size,
     if (o.checked != submit_index_) {  // ¿la CPU ha reescrito el rango? entonces manda la memoria del juego
         o.checked = submit_index_;
         if (!overlay_unchanged(it->first, o)) {
-            erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al buscarlo"), address, size);  // DEPURACIÓN
-            erase_overlay(it);
-            return nullptr;
+            const int kept = keep_rewritten(it);
+            if (kept < 0) return nullptr;
+            if (kept == 0) {
+                erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al buscarlo"), address, size);  // DEPURACIÓN
+                erase_overlay(it);
+                return nullptr;
+            }
         }
     }
     *offset = o.offset + (address - it->first);
@@ -16390,10 +16409,18 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
         if (o.checked != submit_index_) {
             o.checked = submit_index_;
             if (!overlay_unchanged(it->first, o)) {
-                erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al juntar overlays"), address,
-                             size);  // DEPURACIÓN
-                it = erase_overlay(it);
-                continue;
+                const uint64_t at = it->first;
+                const int kept = keep_rewritten(it);
+                if (kept < 0) {
+                    it = overlays_.lower_bound(at);
+                    continue;
+                }
+                if (kept == 0) {
+                    erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al juntar overlays"), address,
+                                 size);  // DEPURACIÓN
+                    it = erase_overlay(it);
+                    continue;
+                }
             }
         }
         parts.push_back({&o, it->first});
@@ -16478,10 +16505,18 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         if (o.checked != submit_index_) {  // como find_overlay: si la CPU reescribió su rango, manda la memoria del juego
             o.checked = submit_index_;
             if (!overlay_unchanged(it->first, o)) {
-                erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al unirlo a un rango nuevo"),
-                             address, size);  // DEPURACIÓN
-                it = erase_overlay(it);
-                continue;
+                const uint64_t at = it->first;
+                const int kept = keep_rewritten(it);
+                if (kept < 0) {
+                    it = overlays_.lower_bound(at);
+                    continue;
+                }
+                if (kept == 0) {
+                    erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al unirlo a un rango nuevo"),
+                                 address, size);  // DEPURACIÓN
+                    it = erase_overlay(it);
+                    continue;
+                }
             }
         }
         keep_at.push_back(it->first);

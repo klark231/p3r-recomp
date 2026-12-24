@@ -3533,6 +3533,7 @@ private:
     // por una lectura (un SSBO o el origen de una copia que cae en parte en lo de la GPU), que meten en la unión bytes que
     // solo escribe la CPU: si la CPU los reescribe sin un comando, la unión entera se tira.
     bool keep_gpu_overlays_ = true, merge_reads_ = true;
+    bool mirror_pointer_ssbos_ = true;  // interruptor sin_espejo_punteros (read_flags)
     bool stencil_off_ = false;   // DEPURACIÓN: interruptor sin_stencil (pipelines sin stencil test)
     bool logic_off_ = false;     // interruptor sin_logica: pipelines sin la operación lógica del juego (como antes)
     bool logic_or_off_ = false;  // interruptor sin_or_emulado: sin logicOp, el OR del juego se queda en COPY (como antes)
@@ -6431,6 +6432,7 @@ void Executor::read_flags() {
     buffer_cache_.stagger = NVN_FLAG("huella_vertices_cada_4");
     templates_ = NVN_FLAG("plantillas");
     skip_set1_ = !NVN_FLAG("sin_saltar_set1");
+    mirror_pointer_ssbos_ = !NVN_FLAG("sin_espejo_punteros");
     memo_layout_ = !NVN_FLAG("sin_memo_layout");
     front_layouts_ = !NVN_FLAG("sin_tabla_layouts");
     buffer_cache_.watch = NVN_FLAG("vigilar_vertices");
@@ -14516,10 +14518,18 @@ void Executor::draw(const cmd::Draw& in) {
         if (!st_.stages[s]) continue;
         const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
         for (const Resource& r : st_.stages[s]->shader.resources) {
-            if (r.kind != Resource::StorageBuffer || r.is_written || r.cbuf_index != 0 || r.cbuf_offset < base ||
-                r.cbuf_offset >= base + 16 * kMaxStorage)
+            if (r.kind != Resource::StorageBuffer || r.is_written) continue;
+            BufferRange range{};
+            if (r.cbuf_index == 0 && r.cbuf_offset >= base && r.cbuf_offset < base + 16 * kMaxStorage) {
+                range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            } else if (r.cbuf_index == 0 || !mirror_pointer_ssbos_ || !pointer_storage(s, r, range)) {
+                // P3R: storage buffers the game passes by pointer (Unreal's NVN2 RHI; pointer_storage) were never checked
+                // here, so the bind inside the pass (mirror(..., false)) found no mirror ready and copied the game's
+                // memory: without the overlays the GPU wrote inside (the 2 KB results the deferred lighting pass
+                // f43bb2c176f8802e reads in a 1.5 MB buffer; green at 2048 on the title screen, exposure flicker).
+                // Now they get their mirror, overlays included, before the pass. <data>/sin_espejo_punteros (live): as before.
                 continue;
-            const BufferRange& range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            }
             VkDeviceSize off = 0;
             if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off))
                 mirror(range.address, range.size, &off);

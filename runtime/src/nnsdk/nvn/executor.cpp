@@ -17698,8 +17698,31 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             alias_to_target(b.tex, b.view);
         if (b.tex) flush_clears(b.tex);  // su borrado diferido, antes de leerla o escribirla
         if (b.tex) apply_texel_writes(*b.tex);
-        if (b.tex && ensure_image(*b.tex, cmd_) && !b.tex->gpu_written && b.tex->storage && cpu_texture_changed(*b.tex))
+        // A 3D texture whose first use is this shader writing it starts as zeros (ensure_image), not as its memory's
+        // bytes: only the GPU fills such a volume, so its memory holds whatever was there before (reused, junk and NaN),
+        // and the cells the pass doesn't write kept it. P3R: the volumetric lightmap volumes built by compute at each area
+        // load lit the scene red, green or white until the next load (found by the P3R-Android port, ducvd89, 1.1.5:
+        // DM_VK_STORE_ZERO3D). <data>/sin_volumen_a_cero (live): uploaded from memory as before.
+        const bool zero_volume = b.tex && r.kind == Resource::Image && r.is_written && !b.tex->gpu_written &&
+                                 !b.tex->uploaded && b.tex->desc.target == kTarget3D && !NVN_FLAG("sin_volumen_a_cero");
+        if (b.tex && ensure_image(*b.tex, cmd_) && !b.tex->gpu_written && b.tex->storage && !zero_volume &&
+            cpu_texture_changed(*b.tex))
             upload(*b.tex);
+        if (zero_volume && b.tex->image) {
+            b.tex->uploaded = true;
+            end_render_pass();
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{b.tex->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+            full_barrier();
+            note_gpu_work();
+            vkCmdClearColorImage(cmd_, b.tex->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            full_barrier();
+            static int logged = 0;
+            if (nvn::first_times(logged, 6))
+                NVN_LOG("volumen %llu %dx%dx%d formato 0x%x: lo escribe un shader primero, empieza a cero (no su memoria)\n",
+                        static_cast<unsigned long long>(b.tex->serial), b.tex->desc.width, b.tex->desc.height,
+                        b.tex->desc.depth, b.tex->desc.format);
+        }
         if (b.tex && b.tex->image && r.kind == Resource::Image && r.is_written) {
             b.tex->gpu_written = true;
             note_texture_gpu_write(*b.tex, "imagen de compute");

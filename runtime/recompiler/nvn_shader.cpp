@@ -1222,6 +1222,51 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
         for (size_t k = 0; k < info.stores_frag_color.size(); k++)
             if (info.stores_frag_color[k]) out.color_outputs |= 1u << k;
         const uint32_t base = binding_base(out.stage);
+        // A size query on an image's handle (HLSL GetDimensions on a RWTexture3D: a TXQ on the image's word) comes out
+        // as a texture of Eden's default type, 2D, at the image's address. Bound to the 3D image, a 2D sampler gets the
+        // 1x1 dummy. Unreal's volumetric lightmap indirection patch (P3R compute 2b016257815c7cd9, 16x16x16 RGBA8UI)
+        // takes its bounds from that query: only cell 0 was written, every cell read brick 0, and the scene was lit by
+        // whatever that brick held (over-bright, green). A texture used only by size queries, at the address of an
+        // image, takes the image's type. Found by nxnative (seedds) on DRAGON QUEST VII Reimagined, "A texture slot that
+        // shares its c2 word with an image slot". Options::query_image_types = false: as before.
+        if (options.query_image_types) {
+            using Shader::IR::Opcode;
+            auto& textures = program.info.texture_descriptors;
+            std::vector<int> query_only(textures.size(), -1);  // -1 unused, 1 only queries, 0 anything else
+            auto image_op = [](Opcode op) {
+                const std::string_view n = Shader::IR::NameOf(op);
+                return op == Opcode::ImageRead || op == Opcode::ImageWrite || n.starts_with("ImageAtomic");
+            };
+            std::vector<std::pair<Shader::IR::Inst*, u32>> queries;
+            for (Shader::IR::Block* block : program.blocks)
+                for (Shader::IR::Inst& inst : block->Instructions()) {
+                    const std::string_view n = Shader::IR::NameOf(inst.GetOpcode());
+                    if (!n.starts_with("Image") || image_op(inst.GetOpcode())) continue;
+                    const auto info = inst.Flags<Shader::IR::TextureInstInfo>();
+                    if (info.type == Shader::TextureType::Buffer || info.descriptor_index >= textures.size()) continue;
+                    const bool query = inst.GetOpcode() == Opcode::ImageQueryDimensions;
+                    int& q = query_only[info.descriptor_index];
+                    q = (q != 0 && query) ? 1 : 0;
+                    if (query) queries.push_back({&inst, info.descriptor_index});
+                }
+            for (u32 k = 0; k < textures.size(); k++) {
+                auto& d = textures[k];
+                if (query_only[k] != 1 || d.count != 1 || d.has_secondary) continue;
+                for (const auto& img : program.info.image_descriptors) {
+                    if (img.cbuf_index != d.cbuf_index || img.cbuf_offset != d.cbuf_offset || img.count != 1 || img.type == d.type)
+                        continue;
+                    d.type = img.type;
+                    for (auto& [inst, index] : queries) {
+                        if (index != k) continue;
+                        auto flags = inst->Flags<Shader::IR::TextureInstInfo>();
+                        flags.type.Assign(img.type);
+                        inst->SetFlags(flags);
+                    }
+                    out.query_image_types++;
+                    break;
+                }
+            }
+        }
         list_resources(info, base, out);
         for (Resource& r : out.resources)  // el SSBO del transform feedback emulado lleva su stride (ver kXfbBank)
             if (r.kind == Resource::StorageBuffer && r.cbuf_index == kXfbBank) r.texture_type = xfb_stride;
@@ -1313,51 +1358,6 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
                         inst.SetArg(2, ir.Select(bad, ir.Imm32(0.0f), clamped));
                     }
                 }
-        }
-        // A size query on an image's handle (HLSL GetDimensions on a RWTexture3D: a TXQ on the image's word) comes out
-        // as a texture of Eden's default type, 2D, at the image's address. Bound to the 3D image, a 2D sampler gets the
-        // 1x1 dummy. Unreal's volumetric lightmap indirection patch (P3R compute 2b016257815c7cd9, 16x16x16 RGBA8UI)
-        // takes its bounds from that query: only cell 0 was written, every cell read brick 0, and the scene was lit by
-        // whatever that brick held (over-bright, green). A texture used only by size queries, at the address of an
-        // image, takes the image's type. Found by nxnative (seedds) on DRAGON QUEST VII Reimagined, "A texture slot that
-        // shares its c2 word with an image slot". Options::query_image_types = false: as before.
-        if (options.query_image_types) {
-            using Shader::IR::Opcode;
-            auto& textures = program.info.texture_descriptors;
-            std::vector<int> query_only(textures.size(), -1);  // -1 unused, 1 only queries, 0 anything else
-            auto image_op = [](Opcode op) {
-                const std::string_view n = Shader::IR::NameOf(op);
-                return op == Opcode::ImageRead || op == Opcode::ImageWrite || n.starts_with("ImageAtomic");
-            };
-            std::vector<std::pair<Shader::IR::Inst*, u32>> queries;
-            for (Shader::IR::Block* block : program.blocks)
-                for (Shader::IR::Inst& inst : block->Instructions()) {
-                    const std::string_view n = Shader::IR::NameOf(inst.GetOpcode());
-                    if (!n.starts_with("Image") || image_op(inst.GetOpcode())) continue;
-                    const auto info = inst.Flags<Shader::IR::TextureInstInfo>();
-                    if (info.type == Shader::TextureType::Buffer || info.descriptor_index >= textures.size()) continue;
-                    const bool query = inst.GetOpcode() == Opcode::ImageQueryDimensions;
-                    int& q = query_only[info.descriptor_index];
-                    q = (q != 0 && query) ? 1 : 0;
-                    if (query) queries.push_back({&inst, info.descriptor_index});
-                }
-            for (u32 k = 0; k < textures.size(); k++) {
-                auto& d = textures[k];
-                if (query_only[k] != 1 || d.count != 1 || d.has_secondary) continue;
-                for (const auto& img : program.info.image_descriptors) {
-                    if (img.cbuf_index != d.cbuf_index || img.cbuf_offset != d.cbuf_offset || img.count != 1 || img.type == d.type)
-                        continue;
-                    d.type = img.type;
-                    for (auto& [inst, index] : queries) {
-                        if (index != k) continue;
-                        auto flags = inst->Flags<Shader::IR::TextureInstInfo>();
-                        flags.type.Assign(img.type);
-                        inst->SetFlags(flags);
-                    }
-                    out.query_image_types++;
-                    break;
-                }
-            }
         }
         out.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
         // Eden escribe gl_ClipDistance sin declarar la capacidad ClipDistance (spirv-val no lo mira, pero SPIR-V la pide

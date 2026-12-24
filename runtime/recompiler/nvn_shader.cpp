@@ -1306,7 +1306,8 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
                         // history, washes the whole screen white: Persona 3 Reload's strip mall), the rest no bigger than
                         // 65504 (the most an RGBA16F target holds).
                         const Shader::IR::F32 v{inst.Arg(2)};
-                        const Shader::IR::F32 clamped{ir.FPClamp(v, ir.Imm32(-65504.0f), ir.Imm32(65504.0f))};
+                        const float top = options.color_max > 0.0f && options.color_max < 65504.0f ? options.color_max : 65504.0f;
+                        const Shader::IR::F32 clamped{ir.FPClamp(v, ir.Imm32(-top), ir.Imm32(top))};
                         const Shader::IR::U1 bad{ir.LogicalOr(ir.FPIsNan(v), ir.FPGreaterThan(ir.FPAbs(v), ir.Imm32(3.0e38f)))};
                         inst.SetArg(2, ir.Select(bad, ir.Imm32(0.0f), clamped));
                     }

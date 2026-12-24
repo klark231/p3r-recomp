@@ -180,6 +180,10 @@ struct Options {
     // through the bloom. Both on Mali unless <data>/no_mali_trig, <data>/no_mali_finite (at translation).
     bool precise_trig = false;
     bool finite_colors = false;
+    // With finite_colors: the largest magnitude a pixel colour may have (65504, the RGBA16F limit, unless set lower).
+    // P3R: pixels of 64960 from bad lighting data, summed by additive light passes, overflowed RGBA16F to Inf, and bloom
+    // plus auto-exposure turned that into a white or magenta screen. <data>/tope_color holds the number.
+    float color_max = 65504.0f;
     // Etapas (bit 1 << Stage) cuyo SPIR-V se pasa por el optimizador de SPIRV-Tools (spirv_opt.cpp: el -O de spirv-opt
     // sin tocar la interfaz ni los bindings) antes de devolverlo. El driver de Qualcomm compila mal el flujo con banderas
     // que deja Eden al estructurar los gotos (un BRX deshecho: el skinning de la cara del cazador, 793657b4, tomaba el

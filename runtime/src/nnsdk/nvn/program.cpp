@@ -327,6 +327,12 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     if (o.broken_mask_extract) h.u32(0x6d61736bu);  // only when on: other drivers keep their cache
     h.u32(o.shared_to_local);
     if (o.precise_trig || o.finite_colors) h.u32(0x7716u | (o.precise_trig ? 1u : 0u) << 16 | (o.finite_colors ? 1u : 0u) << 17);
+    if (o.finite_colors && o.color_max < 65504.0f) {  // only when lowered: everyone else keeps their cache
+        uint32_t bits;
+        memcpy(&bits, &o.color_max, 4);
+        h.u32(0x746f7065u);
+        h.u32(bits);
+    }
     h.u32(o.uniform_barriers);
     h.u32(o.optimize_stages);
     // Switch 2: the translator reads the control section too (stage, attribute and constant layout), so two stages with the
@@ -514,6 +520,19 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         // bloom and the temporal AA into a white screen, gone with the extreme preset (no bloom, no temporal AA).
         // <data>/no_finite_colors (or the old no_mali_finite) at translation: as before (Mali only).
         options.finite_colors = !NVN_FLAG("no_finite_colors") && !NVN_FLAG("no_mali_finite");
+        // <data>/tope_color: a number (for example 1024) caps every pixel colour at it instead of 65504; read once at start.
+        static const float color_max = [] {
+            const char* data = getenv("NIER_DATA");
+            float v = 65504.0f;
+            if (FILE* f = fopen((std::string(data ? data : ".") + "/tope_color").c_str(), "r")) {
+                float x = 0;
+                if (fscanf(f, "%f", &x) == 1 && x >= 1.0f && x < 65504.0f) v = x;
+                fclose(f);
+            }
+            if (v < 65504.0f) NVN_LOG("pixel colours capped at %g (tope_color)\n", v);
+            return v;
+        }();
+        options.color_max = color_max;
         static bool trig_logged = false;
         if (!trig_logged && (options.precise_trig || options.finite_colors)) {
             trig_logged = true;

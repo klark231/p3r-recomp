@@ -17591,6 +17591,20 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             b.tex->gpu_written = true;
             note_texture_gpu_write(*b.tex, "imagen de compute");
         }
+        // DEBUG (trace): a traced compute's 3D textures too, read or written, with what each is (P3R: the volumetric
+        // lightmap's bricks are copied by compute 0116f7b4340833d6 and its ambient layer came out with no blue in some
+        // loads; the capture only had the textures draws sample, not the copy's sources).
+        if (frame_ == trace_frame_ && b.tex) {
+            const Texture* t = b.tex;
+            if (t->desc.target == kTarget3D && frame_volumes_.size() < 24 &&
+                std::find(frame_volumes_.begin(), frame_volumes_.end(), t) == frame_volumes_.end())
+                frame_volumes_.push_back(t);
+            NVN_LOG("F   compute %016llx %s c%u[0x%x]%s -> %dx%dx%d t%d formato 0x%x (vista 0x%x) serial %llu %s storage %p\n",
+                    static_cast<unsigned long long>(cs->print), r.kind == Resource::Image ? "imagen" : "textura", r.cbuf_index,
+                    r.cbuf_offset, r.is_integer ? " entera" : "", t->desc.width, t->desc.height, t->desc.depth, t->desc.target,
+                    t->desc.format, (b.view.flags & kViewFormat) ? b.view.format : 0,
+                    static_cast<unsigned long long>(t->serial), t->gpu_written ? "GPU" : "CPU", static_cast<const void*>(t->storage));
+        }
         textures.push_back(b);
     }
 

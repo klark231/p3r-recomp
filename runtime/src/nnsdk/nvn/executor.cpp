@@ -3249,6 +3249,14 @@ private:
     }
     bool own_targets_ = true;        // interruptor sin_alias_adjuntos (read_flags); con sin_alias tampoco
     void alias_to_target(Texture*& t, TextureViewDesc& v);
+    void alias_to_target_owned(Texture*& t, TextureViewDesc& v);
+    std::unordered_map<const Texture*, std::pair<uint64_t, Texture*>> stencil_owner_memo_;  // alias_to_target
+    bool stencil_fallback_ = true;  // interruptor sin_stencil_huerfano (read_flags)
+    void forget_stencil_owner(const Texture& t) {  // neither as the alias nor as the owner it was found
+        stencil_owner_memo_.erase(&t);
+        for (auto& [alias, found] : stencil_owner_memo_)
+            if (found.second == &t) found = {0, nullptr};
+    }
     // t pasó a ser de la GPU sin ser adjunto (destino de CopyTexture, Downsample, ClearTexture): si nadie es dueño de su
     // memoria, lo es ella, para que los alias de esa memoria la muestreen (MH Stories 2 copia el depth-stencil de la escena
     // a otra textura y lee su stencil con una segunda textura en modo STENCIL sobre la misma memoria: sin dueño, esa leía
@@ -5837,6 +5845,7 @@ void Executor::forget_target_storage(Texture& t) {
     auto it = target_by_storage_.find(t.storage);
     if (it != target_by_storage_.end() && it->second == &t) target_by_storage_.erase(it), rebuild_target_bits();
     forget_shape_owner(t);
+    forget_stencil_owner(t);
 }
 
 void Executor::retire_texture(Texture& t) {
@@ -5844,6 +5853,7 @@ void Executor::retire_texture(Texture& t) {
     astc_waiting_.erase(&t);  // (an encode still away for it is dropped when it's back)
     t.astc_pending.clear();
     forget_shape_owner(t);
+    forget_stencil_owner(t);
     if (t.storage) {
         auto it = target_by_storage_.find(t.storage);
         if (it != target_by_storage_.end() && it->second == &t) target_by_storage_.erase(it), rebuild_target_bits();
@@ -6459,6 +6469,7 @@ void Executor::read_flags() {
     skip_set1_ = !NVN_FLAG("sin_saltar_set1");
     mirror_pointer_ssbos_ = !NVN_FLAG("sin_espejo_punteros");
     merge_on_lookup_ = !NVN_FLAG("sin_mezclar_al_buscar");
+    stencil_fallback_ = !NVN_FLAG("sin_stencil_huerfano");
     memo_layout_ = !NVN_FLAG("sin_memo_layout");
     front_layouts_ = !NVN_FLAG("sin_tabla_layouts");
     buffer_cache_.watch = NVN_FLAG("vigilar_vertices");
@@ -11613,6 +11624,43 @@ void Executor::clear_texture(const cmd::ClearTexture& c) {
 // Una que sí pintó la GPU también, si su memoria tiene otra dueña como adjunto (target_owner): lo suyo fue antes de
 // haber dueña o con sin_alias_adjuntos puesto, y desde entonces todo lo que la nombra va a la imagen de la dueña.
 void Executor::alias_to_target(Texture*& t, TextureViewDesc& v) {
+    Texture* const asked = t;
+    alias_to_target_owned(t, v);
+    if (t != asked || !t || t->gpu_written || !t->storage || t->desc.depth_stencil_mode != 1 || !stencil_fallback_) return;
+    // P3R (characters black on the title screen, some loads): a STENCIL-mode texture over a depth buffer whose memory no
+    // owner was recorded for (target_by_storage_ held another texture of that transient memory, or none after the old
+    // depth object was retired, and two 768x432 depth buffers share the shape), so it read its own image, never written:
+    // stencil 0 everywhere, the toon pass found no character pixels. Then the live GPU-written texture of the same memory
+    // and shape, in STENCIL mode. Looked up once per texture and submit. <data>/sin_stencil_huerfano (live): as before.
+    auto& memo = stencil_owner_memo_[t];
+    if (memo.first != submit_index_) {
+        memo = {submit_index_, nullptr};
+        const Texture* a = t;
+        g_textures.find_if([&](const void*, Texture& o) {
+            const TextureDesc& x = o.desc;
+            const TextureDesc& y = a->desc;
+            if (&o == a || o.storage != a->storage || !o.image || !o.gpu_written || o.limbo || x.width != y.width ||
+                x.height != y.height || x.format != y.format || x.target != y.target ||
+                std::max(x.levels, 1) != std::max(y.levels, 1) || std::max(x.samples, 1) != std::max(y.samples, 1))
+                return false;
+            memo.second = &o;
+            return true;
+        });
+        static int logged = 0;
+        if (nvn::first_times(logged, 12))
+            NVN_LOG("stencil huérfano: textura %llu %dx%d en %p -> %s\n", static_cast<unsigned long long>(t->serial),
+                    t->desc.width, t->desc.height, static_cast<const void*>(t->storage),
+                    memo.second ? ("la " + std::to_string(memo.second->serial) + " de la GPU").c_str() : "ninguna");
+    }
+    if (!memo.second) return;
+    if (!(v.flags & kViewDepthStencil)) {
+        v.flags |= kViewDepthStencil;
+        v.depth_stencil_mode = 1;
+    }
+    t = memo.second;
+}
+
+void Executor::alias_to_target_owned(Texture*& t, TextureViewDesc& v) {
     if (t && t->desc.depth_stencil_mode == 1 && t->storage) {  // DEPURACIÓN: los alias en modo STENCIL (MH Stories 2)
         static std::set<std::string> seen;
         char k[64];

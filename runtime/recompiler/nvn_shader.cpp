@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -357,6 +358,75 @@ std::set<std::pair<u32, u32>> integer_textures(Shader::IR::Program& program, boo
             auto [it, inserted] = (buffer ? by_buffer_descriptor : by_descriptor).try_emplace(info.descriptor_index, integer && any);
             if (!inserted) it->second = it->second && integer && any;
         }
+    // Images written with integers through a format-less store (SUST.P): Eden's ImageWrite carries raw words, and a
+    // float image bound to an integer format (RGBA8UI) gets those words as float bit patterns, converted to 0. P3R: the
+    // volumetric lightmap's 16x16x16 RGBA8UI brick index (computes 2b016257815c7cd9 and 18ca53fbb16dcdc5) came out all
+    // zeros while its source held the bricks, so characters were lit from brick 0: black clothes, no eyes, colours that
+    // changed with each load. An image is declared integer when every component of every store to it is integer
+    // arithmetic, a constant or undefined, or raw bits fetched from a texture declared integer above, with at least one
+    // computed integer; a single float-derived component leaves it float. Plain copies of fetched bits stay float (they
+    // already work with float formats). Only with integer_images, like the formatted ones.
+    if (integer_images) {
+        enum Kind { kImm, kRaw, kInt, kOther };
+        auto join = [](Kind a, Kind b) { return a == kOther || b == kOther ? kOther : std::max(a, b); };
+        std::function<Kind(const Shader::IR::Value&, int, std::set<const Inst*>&)> kind =
+            [&](const Shader::IR::Value& value, int depth, std::set<const Inst*>& seen) -> Kind {
+            if (value.IsImmediate()) return kImm;
+            const Inst* inst = value.InstRecursive();
+            if (!inst || depth > 48) return kOther;
+            if (!seen.insert(inst).second) return kImm;  // a loop through a phi: what comes in from outside decides
+            const Opcode op = inst->GetOpcode();
+            if (op == Opcode::UndefU32) return kImm;
+            if (op == Opcode::Phi) {
+                Kind k = kImm;
+                for (size_t i = 0; i < inst->NumArgs() && k != kOther; i++) k = join(k, kind(inst->Arg(i), depth + 1, seen));
+                return k;
+            }
+            if (op == Opcode::SelectU32) return join(kind(inst->Arg(1), depth + 1, seen), kind(inst->Arg(2), depth + 1, seen));
+            if (op == Opcode::BitCastU32F32) {
+                const Inst* e = inst->Arg(0).IsImmediate() ? nullptr : inst->Arg(0).InstRecursive();
+                if (e && e->GetOpcode() == Opcode::CompositeExtractF32x4 && !e->Arg(0).IsImmediate()) {
+                    const Inst* fetch = e->Arg(0).InstRecursive();
+                    if (fetch && fetch->GetOpcode() == Opcode::ImageFetch) {
+                        const auto info = fetch->Flags<Shader::IR::TextureInstInfo>();
+                        const auto it = by_descriptor.find(info.descriptor_index);
+                        if (info.type != Shader::TextureType::Buffer && it != by_descriptor.end() && it->second) return kRaw;
+                    }
+                }
+                return kOther;
+            }
+            static constexpr std::string_view kIntegerOps[] = {
+                "IAdd", "ISub", "IMul", "INeg", "IAbs", "ShiftLeft", "ShiftRight", "Bitwise", "BitField", "BitCount",
+                "FindUMsb", "FindSMsb", "UMin", "UMax", "SMin", "SMax", "UClamp", "SClamp", "ConvertU32F", "ConvertS32F",
+                "CompositeExtractU32"};
+            const std::string_view name = Shader::IR::NameOf(op);
+            for (std::string_view prefix : kIntegerOps)
+                if (name.starts_with(prefix)) return kInt;
+            return kOther;
+        };
+        std::unordered_map<u32, Kind> by_image;  // descriptor -> the joined kind of everything stored to it
+        for (Shader::IR::Block* block : program.blocks)
+            for (Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() != Opcode::ImageWrite) continue;
+                const auto info = inst.Flags<Shader::IR::TextureInstInfo>();
+                if (info.type == Shader::TextureType::Buffer || info.image_format != Shader::ImageFormat::Typeless) continue;
+                Kind k = kImm;
+                const Shader::IR::Value color = inst.Arg(2);
+                const Inst* build = color.IsImmediate() ? nullptr : color.InstRecursive();
+                if (build && build->GetOpcode() == Opcode::CompositeConstructU32x4) {
+                    for (size_t c = 0; c < 4 && k != kOther; c++) {
+                        std::set<const Inst*> seen;
+                        k = join(k, kind(build->Arg(c), 0, seen));
+                    }
+                } else {
+                    k = kOther;
+                }
+                auto [it, fresh] = by_image.try_emplace(info.descriptor_index, k);
+                if (!fresh) it->second = join(it->second, k);
+            }
+        for (const auto& [index, k] : by_image)
+            if (k == kInt) integer_image_descriptors.insert(index);
+    }
     std::set<std::pair<u32, u32>> out;
     const auto& descriptors = program.info.texture_descriptors;
     for (const auto& [index, integer] : by_descriptor)

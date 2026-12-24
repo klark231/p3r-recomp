@@ -17712,6 +17712,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         // that word. P3R's volumetric lightmap indirection patch (2b016257815c7cd9) takes its bounds from it.
         // <data>/sin_consulta_tipo_imagen: as before.
         static const bool query_image_types_off = NVN_FLAG("sin_consulta_tipo_imagen");
+        bool image_query = false;  // the texture is the size query of an image this shader writes: no upload here
         if (r.kind == Resource::Texture && r.count <= 1 && !query_image_types_off)
             for (const Resource& o : cs->shader.resources) {
                 if (o.kind != Resource::Image || o.cbuf_index != r.cbuf_index || o.cbuf_offset != r.cbuf_offset) continue;
@@ -17720,6 +17721,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                 if (resolve_image(Stage::Compute, *cs, o, it, iv) && it) {
                     b.tex = it;
                     b.view = iv;
+                    image_query = o.is_written;
                     static int logged = 0;
                     if (nvn::first_times(logged, 6) || frame_ == trace_frame_)
                         NVN_LOG("%scompute %016llx: textura c%u[0x%x] en el handle de su imagen -> %dx%dx%d\n",
@@ -17737,8 +17739,11 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         // DM_VK_STORE_ZERO3D). <data>/sin_volumen_a_cero (live): uploaded from memory as before.
         const bool zero_volume = b.tex && r.kind == Resource::Image && r.is_written && !b.tex->gpu_written &&
                                  !b.tex->uploaded && b.tex->desc.target == kTarget3D && !NVN_FLAG("sin_volumen_a_cero");
+        // The size query of a volume this shader writes (bound first, above) leaves it to the image's binding: uploaded
+        // here, its stale memory went in before zero_volume could start it at zero (P3R: the volumetric lightmap
+        // indirection, 16x16x16 RGBA8UI, kept junk brick coordinates outside each patch: green and magenta light).
         if (b.tex && ensure_image(*b.tex, cmd_) && !b.tex->gpu_written && b.tex->storage && !zero_volume &&
-            cpu_texture_changed(*b.tex))
+            !(image_query && b.tex->desc.target == kTarget3D && !b.tex->uploaded) && cpu_texture_changed(*b.tex))
             upload(*b.tex);
         if (zero_volume && b.tex->image) {
             b.tex->uploaded = true;
@@ -17750,7 +17755,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             vkCmdClearColorImage(cmd_, b.tex->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
             full_barrier();
             static int logged = 0;
-            if (nvn::first_times(logged, 6))
+            if (nvn::first_times(logged, 40))
                 NVN_LOG("volumen %llu %dx%dx%d formato 0x%x: lo escribe un shader primero, empieza a cero (no su memoria)\n",
                         static_cast<unsigned long long>(b.tex->serial), b.tex->desc.width, b.tex->desc.height,
                         b.tex->desc.depth, b.tex->desc.format);
